@@ -13,7 +13,7 @@ iconset="$PWD/target/YozakuraPC.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$iconset"
 cp README.txt CREDITS.txt "$dist/"
 lipo -create target/{aarch64,x86_64}-apple-darwin/release/YozakuraPC -output "$app/Contents/MacOS/YozakuraPC"
-lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/YozakuraPC"
+lipo "$app/Contents/MacOS/YozakuraPC" -verify_arch x86_64 arm64
 for n in 16 32 128 256 512; do
     sips -z "$n" "$n" assets/emblem.png --out "$iconset/icon_${n}x${n}.png" >/dev/null
     sips -z "$((2*n))" "$((2*n))" assets/emblem.png --out "$iconset/icon_${n}x${n}@2x.png" >/dev/null

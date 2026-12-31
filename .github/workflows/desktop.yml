@@ -27,6 +27,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1600x900x24" ../dist/Linux/YozakuraPC --verify
           cat verified.txt
           grep -q 'Limits: 0x0' verified.txt
+          test "$(ls *.png | wc -l)" -eq 14
       - uses: actions/upload-artifact@v4
         with:
           name: Linux
@@ -47,6 +48,16 @@ jobs:
         run: |
           mkdir target/verify
           cd target/verify
+          uname -m
           ../dist/macOS/YozakuraPC.app/Contents/MacOS/YozakuraPC --verify
           cat verified.txt
           grep -q 'Limits: 0x0' verified.txt
+          test "$(ls *.png | wc -l)" -eq 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macOS-verify
+          path: |
+            target/verify/*.png
+            target/verify/verified.txt
+          if-no-files-found: ignore
