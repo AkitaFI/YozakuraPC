@@ -18,6 +18,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dri xvfb xauth
       - run: sh scripts/linux.sh
+      - name: Check isolated audio buses without a sound device
+        run: cargo test --release --locked
       - name: Verify menu, rollback, garden and shader rendering
         env:
           LIBGL_ALWAYS_SOFTWARE: '1'
@@ -27,7 +29,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1600x900x24" ../dist/Linux/YozakuraPC --verify
           cat verified.txt
           grep -q 'Limits: 0x0' verified.txt
-          test "$(ls *.png | wc -l)" -eq 14
+          test "$(ls *.png | wc -l)" -eq 18
       - uses: actions/upload-artifact@v4
         with:
           name: Linux
@@ -52,7 +54,7 @@ jobs:
           ../dist/macOS/YozakuraPC.app/Contents/MacOS/YozakuraPC --verify
           cat verified.txt
           grep -q 'Limits: 0x0' verified.txt
-          test "$(ls *.png | wc -l)" -eq 14
+          test "$(ls *.png | wc -l)" -eq 18
       - uses: actions/upload-artifact@v4
         if: always()
         with:

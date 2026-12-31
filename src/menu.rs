@@ -1,4 +1,8 @@
-use crate::{ffi::*, settings::*};
+use crate::{
+    captions::{self, CUT, DURATION, PREVIEW},
+    ffi::*,
+    settings::*,
+};
 use std::{ffi::CString, fs};
 const WHITE: u32 = 0xfffaffff;
 const SUB: u32 = 0xc6c4deff;
@@ -41,6 +45,7 @@ enum Page {
     Home,
     Prefs,
     Gallery,
+    Preview,
     Loading,
     Garden,
     Bench,
@@ -109,6 +114,8 @@ struct App {
     caption: usize,
     capend: f32,
     speak_at: f32,
+    cue: Option<usize>,
+    feedback_at: f32,
     fade: f32,
     prev: f32,
     focus: bool,
@@ -219,9 +226,10 @@ impl App {
                     notice = "Нет доступного аудиовыхода".into()
                 }
             }
-            cfg.audio(!test);
+            cfg.audio(!test, false);
             if !test {
-                mix_play(0)
+                mix_play(0);
+                mix_play(BREEZE)
             }
             ds_sync(if test { 0 } else { cfg.v("sync") });
             SetTargetFPS(if test { 0 } else { FPS[cfg.v("cap") as usize] });
@@ -258,6 +266,8 @@ impl App {
             caption: 0,
             capend: 0.,
             speak_at: 0.,
+            cue: None,
+            feedback_at: 0.,
             fade: 0.,
             prev: now(),
             focus: true,
@@ -281,6 +291,9 @@ impl App {
         self.cfg.v(k)
     }
     fn go(&mut self, p: Page) {
+        if self.page == Preview {
+            unsafe { mix_stop_effect(CHIME) }
+        }
         self.page = p;
         self.enter = now();
         self.fade = if self.v("motion") == 1 { 0.24 } else { 0. };
@@ -288,6 +301,7 @@ impl App {
         self.drag = false;
         self.capend = 0.;
         self.speak_at = 0.;
+        self.cue = None;
         if p == Home {
             self.say(0, false)
         } else {
@@ -342,10 +356,14 @@ impl App {
             return;
         }
         if r.action() {
-            if r.k == "sample" {
-                self.say(14, true)
-            } else {
-                self.launch(true)
+            match r.k.as_str() {
+                "sample" => self.say(14, true),
+                "preview" => {
+                    self.until = 0.;
+                    self.go(Preview);
+                }
+                "bench" => self.launch(true),
+                _ => (),
             }
             return;
         }
@@ -368,10 +386,32 @@ impl App {
             unsafe { mix_stop_voice() }
             self.speak_at = 0.
         }
-        if r.k == "subsize" || r.k == "subs" || r.k == "subbg" {
+        if matches!(r.k.as_str(), "subsize" | "subs" | "subbg" | "subcolor") {
             self.say(0, false)
         }
-        play(1)
+        if r.slider() && self.tab == 3 {
+            self.audio_feedback(&r.k, false);
+        } else {
+            play(1)
+        }
+    }
+    fn update_mix(&self) {
+        let ambient = matches!(self.page, Garden | Preview)
+            || self.page == Prefs && self.tab == 3 && self.all[self.tab][self.row].k == "ambience";
+        self.cfg.audio(self.focus, ambient);
+    }
+    fn audio_feedback(&mut self, key: &str, dragging: bool) {
+        self.update_mix();
+        if dragging && now() < self.feedback_at {
+            return;
+        }
+        self.feedback_at = now() + 0.22;
+        match key {
+            "interaction" => play(2),
+            "fx" => play(4),
+            "master" | "ui" => play(1),
+            _ => (),
+        }
     }
     fn restore(&mut self) -> bool {
         let restored = self
@@ -732,7 +772,11 @@ impl App {
             let fraction = ((a.x - 975.) / 221.).clamp(0., 1.);
             let val =
                 r.lo + ((r.hi - r.lo) as f32 * fraction / r.step as f32).round() as i32 * r.step;
+            let changed = val != self.v(&r.k);
             self.cfg.set(&r.k, val.clamp(r.lo, r.hi));
+            if self.tab == 3 && (changed || a.click) {
+                self.audio_feedback(&r.k, !a.click);
+            }
             return;
         }
         if line && a.click || a.h != 0 || a.accept {
@@ -758,7 +802,7 @@ impl App {
         }
         self.focus = focus;
         if !self.silent {
-            self.cfg.audio(focus);
+            self.update_mix();
             unsafe {
                 SetTargetFPS(if self.page == Bench {
                     0
@@ -805,6 +849,29 @@ impl App {
             }
             Home => self.home_input(a),
             Prefs => self.prefs_input(a),
+            Preview => {
+                let age = t - self.enter;
+                if a.back || a.click && a.at(65., 710., 235., 70.) || age >= DURATION {
+                    self.go(Prefs);
+                    play(3);
+                    return;
+                }
+                if a.accept || a.click && a.at(1080., 710., 295., 70.) {
+                    unsafe {
+                        mix_stop_voice();
+                        mix_stop_effect(CHIME);
+                    }
+                    self.enter = if age < CUT { t - CUT } else { t };
+                    self.cue = None;
+                }
+                let cue = captions::current(PREVIEW, t - self.enter);
+                if self.cue != cue {
+                    self.cue = cue;
+                    if let Some(i) = cue {
+                        play(PREVIEW[i].slot);
+                    }
+                }
+            }
             Gallery => {
                 if a.back || a.click && a.at(60., 718., 195., 64.) {
                     self.go(Home);
@@ -1268,6 +1335,168 @@ impl App {
         );
     }
 
+    fn subtitle(
+        &self,
+        text: &str,
+        speaker: Option<&str>,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        scene: bool,
+    ) {
+        let size = if scene {
+            [21., 26., 32., 39.]
+        } else {
+            [15., 17.5, 20., 23.]
+        }[self.v("subsize") as usize];
+        let bg = [0, 0x0e0b1f78, 0x0e0b1fe9, 0x0e0b1fff][self.v("subbg") as usize];
+        let fg = [WHITE, 0xffed99ff, 0xb2ebffff][self.v("subcolor") as usize];
+        let speaker = speaker.filter(|_| self.v("subnames") == 1);
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        let limit = max_width - 44.;
+        for word in text.split_whitespace() {
+            let before = line.len();
+            if before > 0 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            if before > 0 && text_width(&line, size) > limit {
+                line.truncate(before);
+                lines.push(line);
+                line = word.to_owned();
+            }
+        }
+        lines.push(line);
+        let name_height = if speaker.is_some() { size * 1.08 } else { 0. };
+        let spacing = size * 1.24;
+        let width = (lines
+            .iter()
+            .map(|s| text_width(s, size))
+            .fold(132., f32::max)
+            + 44.)
+            .min(max_width);
+        let height = spacing * lines.len() as f32 + name_height + if scene { 26. } else { 16. };
+        blockr(x - width / 2., y - height / 2., width, height, 8., bg);
+        let top = y - (height - if scene { 26. } else { 16. }) / 2.;
+        if let Some(name) = speaker {
+            txt(
+                name,
+                x,
+                top + name_height * 0.42,
+                size * 0.77,
+                width - 20.,
+                PINK,
+                11,
+            );
+        }
+        for (i, line) in lines.iter().enumerate() {
+            txt(
+                line,
+                x,
+                top + name_height + (i as f32 + 0.5) * spacing,
+                size,
+                width - 28.,
+                fg,
+                11,
+            );
+        }
+    }
+    fn preview(&mut self, a: &Input) {
+        let t = (now() - self.enter).clamp(0., DURATION);
+        let animation = t >= CUT;
+        let motion = self.v("motion") == 1;
+        let pan = if motion {
+            (t - CUT).max(0.) / (DURATION - CUT)
+        } else {
+            0.
+        };
+        unsafe {
+            backdrop(
+                if animation { 8 } else { 6 },
+                1.04 + 0.12 * pan,
+                -66. * pan,
+                20. * pan,
+                WHITE,
+            )
+        };
+        if animation {
+            unsafe { wind_bell(if motion { t - CUT } else { 0. }) }
+            self.petals();
+        }
+        if motion {
+            backdrop_dim(alpha(0x0b081aff, 1. - (t - CUT).abs() / 0.35));
+        }
+        gradient(-3600., 0., 8640., 245., 0x0d0924ef, 0x0d092400, true);
+        gradient(-3600., 465., 8640., 345., 0x0d092400, 0x0d0924fa, true);
+        glow_icon(2, 67., 47., 64., 64., WHITE);
+        spaced("ТЕСТ ЗВУКА И СУБТИТРОВ", 147., 61., 14., 480., LIGHT, 9, 2.);
+        txt(
+            if animation {
+                "02   /   Анимация"
+            } else {
+                "01   /   Диалог"
+            },
+            147.,
+            96.,
+            27.,
+            480.,
+            WHITE,
+            9,
+        );
+        let enabled = self.v(if animation { "subscene" } else { "subdialog" }) == 1;
+        txt(
+            if enabled {
+                "Субтитры включены"
+            } else {
+                "Субтитры выключены"
+            },
+            1367.,
+            82.,
+            18.,
+            395.,
+            if enabled { WHITE } else { LIGHT },
+            13,
+        );
+        if let Some(i) = self.cue {
+            let cue = &PREVIEW[i];
+            if cue.visible(&self.cfg) {
+                self.subtitle(cue.text, cue.speaker, 720., 606., 1180., true);
+            }
+        }
+        let left = a.at(65., 710., 235., 70.);
+        let right = a.at(1080., 710., 295., 70.);
+        self.hand |= left || right;
+        btn(
+            68.,
+            720.,
+            222.,
+            49.,
+            &format!("{}    Назад", self.saved.key(1, self.pad)),
+            left,
+            false,
+        );
+        btn(
+            1085.,
+            720.,
+            284.,
+            49.,
+            &format!(
+                "{}    {}",
+                self.saved.key(0, self.pad),
+                if animation {
+                    "Повторить"
+                } else {
+                    "К анимации"
+                }
+            ),
+            right,
+            true,
+        );
+        rect(330., 743., 715., 3., 0xffffff54);
+        rect(330., 743., 715. * t / DURATION, 3., PINK);
+        unsafe { rhomb(330. + 715. * CUT / DURATION, 744.5, 10., WHITE) }
+    }
     fn gallery(&mut self, a: &Input) {
         self.background(7);
         backdrop_dim(0x0d0a1fee);
@@ -1530,6 +1759,7 @@ impl App {
             Home => self.home(a),
             Prefs => self.settings(a),
             Gallery => self.gallery(a),
+            Preview => self.preview(a),
             Loading => self.loading(),
             Garden | Bench | Report => self.world(a),
         }
@@ -1544,37 +1774,35 @@ impl App {
             self.modal(d, a)
         }
         let toast = now() < self.until && !self.toast.is_empty();
-        if toast || self.v("subs") == 1 && now() < self.capend && self.dialog.is_none() {
-            let s = if toast {
-                &self.toast
-            } else {
-                SAY[self.caption]
-            };
-            let z = if toast {
-                17.
-            } else {
-                15. + self.v("subsize") as f32 * 2.5
-            };
-            let w = (s.chars().count() as f32 * z * 0.64 + 48.)
-                .clamp(166., if self.page == Prefs { 560. } else { 671. });
+        let (x, y, width) = match self.page {
+            Prefs => (537., 747., 574.),
+            Loading => (720., 481., 850.),
+            Gallery => (720., 60., 645.),
+            _ => (837., 756., 671.),
+        };
+        let menu_caption = self.v("subs") == 1 && now() < self.capend && self.dialog.is_none();
+        if menu_caption && !(toast && self.toast == SAY[self.caption]) {
+            self.subtitle(SAY[self.caption], None, x, y, width, false);
+        }
+        let sound_caption = self.page == Loading
+            && !self.bench
+            && self.v("subscene") == 1
+            && self.v("subsounds") == 1
+            && now() - self.enter < 1.65;
+        if sound_caption {
+            self.subtitle("[Звучит аккорд]", None, x, y, width, true);
+        }
+        if toast {
             let (x, y) = if self.dialog.is_some() {
                 (720., 610.)
-            } else if self.page == Prefs {
-                (537., 747.)
-            } else if self.page == Loading {
-                (720., 481.)
-            } else if self.page == Gallery {
-                (720., 60.)
+            } else if menu_caption || sound_caption {
+                (720., 28.)
             } else {
-                (837., 756.)
+                (x, y)
             };
-            let bg = if toast {
-                0x0e0b1fe9
-            } else {
-                [0, 0x0e0b1f78, 0x0e0b1fe9, 0x0e0b1fff][self.v("subbg") as usize]
-            };
-            blockr(x - w / 2., y - 20., w, 40., 7., bg);
-            txt(s, x, y, z, w - 24., if toast { PINK } else { WHITE }, 11);
+            let w = (text_width(&self.toast, 17.) + 44.).clamp(166., width);
+            blockr(x - w / 2., y - 20., w, 40., 7., 0x0e0b1fe9);
+            txt(&self.toast, x, y, 17., w - 24., PINK, 11);
         }
         if fade > 0. {
             backdrop_dim(alpha(0x0b091cfa, fade * fade))
@@ -1744,6 +1972,63 @@ fn verify(app: &mut App) {
     app.update(&click(240., 374.));
     assert_eq!(app.tab, 3);
     snap(app, "06-Sound");
+    // Muting interactions and scene voices must not mute music or narration.
+    app.update(&click(975., 400.));
+    app.update(&click(975., 504.));
+    assert_eq!((app.v("interaction"), app.v("speech")), (0, 0));
+    assert_eq!((app.v("music"), app.v("volume"), app.v("ui")), (48, 80, 82));
+    app.update(&click(1250., 608.));
+    assert_eq!(app.page, Preview);
+    app.update(&back());
+    assert_eq!((app.page, app.tab, app.row), (Prefs, 3, 8));
+    app.update(&click(215., 558.));
+    assert_eq!(app.tab, 6);
+    app.update(&click(1310., 192.)); // menu subtitles off
+    app.update(&click(1310., 400.)); // sound descriptions
+    app.update(&click(1310., 452.));
+    app.update(&click(1310., 452.)); // largest size
+    app.update(&click(1310., 556.)); // yellow
+    app.update(&click(1258., 748.));
+    assert!(Config::read(&app.all, false) == app.saved);
+    assert_eq!(
+        (app.v("subsize"), app.v("subs"), app.v("subsounds")),
+        (3, 0, 1)
+    );
+    snap(app, "15-Subtitles");
+    app.update(&click(1250., 608.));
+    assert_eq!(app.page, Preview);
+    app.enter = now() - 0.65;
+    app.update(&Input::default());
+    assert_eq!(app.cue, Some(0));
+    assert!(PREVIEW[0].visible(&app.cfg));
+    snap(app, "16-SoundCaption");
+    app.enter = now() - 4.5;
+    app.update(&Input::default());
+    assert_eq!(app.cue, Some(2));
+    assert!(PREVIEW[2].visible(&app.cfg));
+    snap(app, "17-Dialogue");
+    app.update(&key());
+    assert!(now() - app.enter >= CUT - 0.01);
+    app.enter = now() - 11.;
+    app.update(&Input::default());
+    assert_eq!(app.cue, Some(5));
+    snap(app, "18-Animation");
+    app.update(&key());
+    assert!(app.cue.is_none());
+    app.enter = now() - DURATION - 0.1;
+    app.update(&Input::default());
+    assert_eq!((app.page, app.tab, app.row), (Prefs, 6, 8));
+    app.update(&click(1310., 244.));
+    assert!(!PREVIEW[2].visible(&app.cfg) && PREVIEW[5].visible(&app.cfg));
+    app.update(&click(1310., 244.));
+    app.update(&click(1310., 296.));
+    assert!(PREVIEW[2].visible(&app.cfg) && !PREVIEW[5].visible(&app.cfg));
+    app.update(&back());
+    assert_eq!(app.dialog, Some(Discard));
+    app.update(&click(833., 481.));
+    assert_eq!(app.page, Home);
+    assert_eq!(app.v("subscene"), 1);
+    app.update(&click(270., 404.));
     app.update(&click(130., 309.));
     assert_eq!(app.tab, 2);
     snap(app, "07-Performance");
@@ -1808,5 +2093,23 @@ fn verify(app: &mut App) {
     assert_eq!(app.dialog, Some(Quit));
     app.update(&click(780., 487.));
     assert!(app.quit);
+    let mut legacy = app.saved.clone();
+    for k in ["interaction", "ui", "speech", "ambience"] {
+        legacy.values.remove(k);
+    }
+    legacy.set("fx", 0);
+    legacy.set("volume", 31);
+    write("settings.json", &legacy).unwrap();
+    let upgraded = Config::read(&app.all, false);
+    assert_eq!(
+        (
+            upgraded.v("interaction"),
+            upgraded.v("ui"),
+            upgraded.v("ambience"),
+            upgraded.v("speech")
+        ),
+        (0, 0, 0, 31)
+    );
+    write("settings.json", &app.saved).unwrap();
     fs::write("verified.txt", log).unwrap();
 }

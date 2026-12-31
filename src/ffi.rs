@@ -1,5 +1,19 @@
 #![allow(non_snake_case)]
 use std::ffi::{c_char, CStr, CString};
+// Order matches enum MixBus in c/mixer.h.
+#[repr(i32)]
+enum Bus {
+    Music,
+    Fx,
+    Interaction,
+    Ui,
+    MenuVoice,
+    SceneVoice,
+    Ambience,
+}
+pub const BUS_COUNT: usize = Bus::Ambience as usize + 1;
+pub const BREEZE: i32 = 62;
+pub const CHIME: i32 = 63;
 extern "C" {
     pub fn SetTraceLogLevel(i: i32);
     pub fn SetConfigFlags(flags: u32);
@@ -19,6 +33,7 @@ extern "C" {
     pub fn GetMouseWheelMove() -> f32;
     pub fn asset(i: i32, p: *const u8, n: i32);
     pub fn ui_init();
+    pub fn wind_bell(t: f32);
     pub fn ui_free();
     pub fn ui_size(x: *mut f32, y: *mut f32);
     pub fn ui_shift(x: f32);
@@ -27,6 +42,7 @@ extern "C" {
     pub fn rhomb(x: f32, y: f32, d: f32, c: u32);
     pub fn sprite(id: i32, x: f32, y: f32, w: f32, h: f32, angle: f32, tint: u32);
     pub fn backdrop(id: i32, z: f32, x: f32, y: f32, tint: u32);
+    fn label_width(s: *const c_char, size: f32) -> f32;
     fn label(s: *const c_char, x: f32, y: f32, size: f32, m: f32, c: u32, f: i32, spacing: f32);
     pub fn ui_button() -> i32;
     pub fn ui_hit(i: i32) -> i32;
@@ -62,10 +78,13 @@ extern "C" {
     pub fn mix_close();
     pub fn mix_name(d: i32, p: *mut c_char, n: i32);
     pub fn mix_count() -> i32;
-    pub fn mix_load(i: i32, p: *const u8, n: i32);
+    fn mix_load(i: i32, bus: Bus, p: *const u8, n: i32);
     pub fn mix_play(i: i32);
     pub fn mix_stop_voice();
-    pub fn mix_levels(a: f32, m: f32, e: f32, v: f32, d: i32, r: i32);
+    pub fn mix_stop_effect(slot: i32);
+    pub fn mix_levels(master: f32, gains: *const [f32; BUS_COUNT], duck: i32, range: i32);
+    #[cfg(test)]
+    fn mix_render(out: *mut i16, frames: u32);
     pub fn garden_rt(mode: i32);
     pub fn garden_init();
     pub fn garden_free();
@@ -129,6 +148,9 @@ pub fn device(n: i32) -> String {
         CStr::from_ptr(b.as_ptr()).to_string_lossy().to_string()
     }
 }
+pub fn text_width(s: &str, size: f32) -> f32 {
+    CString::new(s).map_or(0., |s| unsafe { label_width(s.as_ptr(), size) })
+}
 pub fn txt(s: &str, x: f32, y: f32, z: f32, w: f32, c: u32, f: i32) {
     spaced(s, x, y, z, w, c, f, 0.)
 }
@@ -154,4 +176,52 @@ pub fn icon(i: i32, x: f32, y: f32, d: f32, c: u32) {
 }
 pub fn play(n: i32) {
     unsafe { mix_play(n) }
+}
+
+// Run the actual PCM callback offline, with no window or device.
+#[test]
+fn isolated_audio_channels() {
+    let render = |frames: usize| {
+        let mut pcm = vec![0i16; frames * 2];
+        unsafe {
+            mix_render(pcm.as_mut_ptr(), frames as u32);
+        }
+        pcm.iter().any(|&s| s != 0)
+    };
+    let set = |master, gains: [f32; BUS_COUNT]| unsafe {
+        mix_levels(master, &gains, 0, 0);
+        render(441); // let the gain ramp finish
+    };
+    unsafe { embed() };
+    for (slot, bus) in [
+        (1, Bus::Ui),
+        (2, Bus::Interaction),
+        (5, Bus::Fx),
+        (63, Bus::Fx),
+        (7, Bus::MenuVoice),
+        (58, Bus::SceneVoice),
+        (0, Bus::Music),
+        (62, Bus::Ambience),
+    ] {
+        let mut solo = [0.; BUS_COUNT];
+        solo[bus as usize] = 1.;
+        let mut muted = solo.map(|gain| 1. - gain);
+        if slot == BREEZE {
+            muted[Bus::Music as usize] = 0.;
+        }
+        render(5 * 44100); // drain previous one-shots
+        set(1., muted);
+        play(slot);
+        assert!(!render(11025), "slot {slot} leaked to a different channel");
+        set(1., solo);
+        play(slot);
+        assert!(render(11025), "slot {slot} silent when soloed");
+        if slot == CHIME {
+            unsafe { mix_stop_effect(slot) }
+            render(882);
+            assert!(!render(4410), "chime leaked after leaving the preview");
+        }
+    }
+    set(0., [1.; BUS_COUNT]);
+    assert!(!render(4410), "master mute must silence both loops");
 }

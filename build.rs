@@ -77,13 +77,18 @@ fn main() {
         .compile()
         .unwrap();
     let mut data = String::new();
-    let mut embed = |api: &str, i: usize, name: String| {
+    let mut embed = |bus: &str, i: usize, name: String| {
         let path = PathBuf::from("assets")
             .join(name)
             .canonicalize()
             .expect("embedded asset");
+        let load = if bus.is_empty() {
+            format!("asset({i},")
+        } else {
+            format!("mix_load({i},Bus::{bus},")
+        };
         data.push_str(&format!(
-            "{{let f=include_bytes!({path:?}); {api}({i},f.as_ptr(),f.len() as i32);}}\n"
+            "{{let f=include_bytes!({path:?}); {load}f.as_ptr(),f.len() as i32);}}\n"
         ));
     };
     for (i, name) in [
@@ -106,13 +111,21 @@ fn main() {
     .iter()
     .enumerate()
     {
-        embed("asset", i, name.to_string());
+        embed("", i, name.to_string());
     }
-    for (i, name) in ["theme", "hover", "select", "back", "save", "start", "error"]
-        .iter()
-        .enumerate()
+    for (i, (name, bus)) in [
+        ("theme", "Music"),
+        ("hover", "Ui"),
+        ("select", "Interaction"),
+        ("back", "Interaction"),
+        ("save", "Fx"),
+        ("start", "Fx"),
+        ("error", "Fx"),
+    ]
+    .iter()
+    .enumerate()
     {
-        embed("mix_load", i, format!("sound/{name}.wav"));
+        embed(bus, i, format!("sound/{name}.wav"));
     }
     for (v, sub) in ["", "dmitri/", "ekaterina/"].iter().enumerate() {
         for (i, name) in [
@@ -137,9 +150,18 @@ fn main() {
         .iter()
         .enumerate()
         {
-            embed("mix_load", 7 + v * 17 + i, format!("voice/{sub}{name}.wav"));
+            embed(
+                "MenuVoice",
+                7 + v * 17 + i,
+                format!("voice/{sub}{name}.wav"),
+            );
         }
     }
+    for (i, name) in ["ring", "garden", "bridge", "wind"].iter().enumerate() {
+        embed("SceneVoice", 58 + i, format!("voice/preview/{name}.wav"));
+    }
+    embed("Ambience", 62, "sound/breeze.wav".into());
+    embed("Fx", 63, "sound/chime.wav".into());
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("assets.rs"),
         format!("{{{data}}}"),

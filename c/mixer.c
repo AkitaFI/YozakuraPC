@@ -32,12 +32,13 @@
 
 enum {
     RATE = 44100, BLOCK = 441, QUEUE = 3,
-    SLOTS = 80, FIRST_VOICE = 7, EFFECTS = 10, VOICES = 3
+    SLOTS = 80, EFFECTS = 10, VOICES = 3
 };
 
 typedef struct {
     const unsigned char *pcm;
     unsigned frames, channels, rate;
+    int bus;
 } Clip;
 
 typedef struct {
@@ -48,7 +49,7 @@ typedef struct {
 } Track;
 
 typedef struct {
-    float master, music, fx, voice;
+    float master, gain[BUS_COUNT];
     int duck, range;
 } Levels;
 
@@ -64,9 +65,9 @@ static void lock_mix(void) { pthread_mutex_lock(&mix_lock); }
 static void unlock_mix(void) { pthread_mutex_unlock(&mix_lock); }
 #endif
 static Clip bank[SLOTS];
-static Track score, effects[EFFECTS], voices[VOICES];
+static Track score, ambience, effects[EFFECTS], voices[VOICES];
 static unsigned next_effect;
-static Levels levels = {1.0f, 1.0f, 1.0f, 1.0f, 1, 0};
+static Levels levels;
 static Levels current;
 static float bed_gain = 1.0f, peak, compression = 1.0f;
 
@@ -111,9 +112,10 @@ static Clip read_wav(const unsigned char *data, int len) {
     return clip;
 }
 
-void mix_load(int slot, const unsigned char *data, int len) {
-    if ((unsigned)slot >= SLOTS) return;
+void mix_load(int slot, int bus, const unsigned char *data, int len) {
+    if ((unsigned)slot >= SLOTS || (unsigned)bus >= BUS_COUNT) return;
     Clip clip = read_wav(data, len);
+    clip.bus = bus;
     lock_mix();
     bank[slot] = clip;
     unlock_mix();
@@ -121,6 +123,14 @@ void mix_load(int slot, const unsigned char *data, int len) {
 
 static void fade_voices(void) {
     for (int i = 0; i < VOICES; ++i) voices[i].fading = 1;
+}
+
+void mix_stop_effect(int slot) {
+    if ((unsigned)slot >= SLOTS) return;
+    lock_mix();
+    for (int i = 0; i < EFFECTS; ++i)
+        if (effects[i].clip.pcm == bank[slot].pcm) effects[i].fading = 1;
+    unlock_mix();
 }
 
 void mix_stop_voice(void) {
@@ -135,9 +145,12 @@ void mix_play(int slot) {
     if (bank[slot].pcm) {
         Track t = {0};
         t.clip = bank[slot];
-        if (slot == 0) {
-            if (score.clip.pcm != t.clip.pcm) score = t;
-        } else if (slot < FIRST_VOICE) {
+        int bus = t.clip.bus;
+        if (bus == MUSIC || bus == AMBIENCE) {
+            Track *loop = bus == MUSIC ? &score : &ambience;
+            if (loop->clip.pcm != t.clip.pcm) *loop = t;
+        } else if (bus != MENU_VOICE && bus != SCENE_VOICE) {
+            t.envelope = 1.0f;
             effects[next_effect++ % EFFECTS] = t;
         } else {
             fade_voices();
@@ -157,9 +170,9 @@ static float level(float x) {
     return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f;
 }
 
-void mix_levels(float master, float music, float fx, float voice, int duck, int range) {
-    Levels next = {level(master), level(music), level(fx), level(voice),
-                   duck != 0, range >= 0 && range <= 2 ? range : 0};
+void mix_levels(float master, const float gains[BUS_COUNT], int duck, int range) {
+    Levels next = {level(master), {0}, duck != 0, range >= 0 && range <= 2 ? range : 0};
+    for (int i = 0; i < BUS_COUNT; ++i) next.gain[i] = level(gains[i]);
     lock_mix();
     levels = next;
     unlock_mix();
@@ -206,35 +219,46 @@ static int16_t output(float x) {
     return (int16_t)(x * 32767.0f);
 }
 
-static void render(int16_t *dst, unsigned frames) {
+/* Also used by the offline mix check with no output device open. */
+void mix_render(int16_t *dst, unsigned frames) {
     lock_mix();
     /* Linear ramps over one buffer (normally 10 ms) also guarantee absolute silence at volume 0. */
     const Levels start = current;
     for (unsigned frame = 0; frame < frames; ++frame) {
         float f = (float)(frame + 1) / frames;
         float master = start.master + f * (levels.master - start.master);
-        float music = start.music + f * (levels.music - start.music);
-        float fx = start.fx + f * (levels.fx - start.fx);
-        float voice = start.voice + f * (levels.voice - start.voice);
+        float gains[BUS_COUNT];
+        for (int i = 0; i < BUS_COUNT; ++i)
+            gains[i] = start.gain[i] + f * (levels.gain[i] - start.gain[i]);
         float l = 0.0f, r = 0.0f;
         int speaking = 0;
         for (int i = 0; i < VOICES; ++i) {
             Track *v = &voices[i];
             if (!v->clip.pcm) continue;
+            float voice = gains[v->clip.bus];
             if (v->fading) {
                 v->envelope -= 1.0f / (RATE * 0.018f);
                 if (v->envelope <= 0.0f) { v->clip.pcm = NULL; continue; }
             } else {
                 v->envelope = level(v->envelope + 1.0f / (RATE * 0.006f));
-                speaking = 1;
+                speaking |= voice > 0.001f;
             }
             add(v, voice * v->envelope, 0, &l, &r);
         }
-        int duck = speaking && levels.duck && voice > 0.001f;
+        int duck = speaking && levels.duck;
         float target = duck ? 0.30f : 1.0f;
         bed_gain += (target - bed_gain) / (RATE * (duck ? 0.025f : 0.20f));
-        add(&score, music * bed_gain, 1, &l, &r);
-        for (int i = 0; i < EFFECTS; ++i) add(&effects[i], fx, 0, &l, &r);
+        add(&score, gains[MUSIC] * bed_gain, 1, &l, &r);
+        add(&ambience, gains[AMBIENCE], 1, &l, &r);
+        for (int i = 0; i < EFFECTS; ++i) {
+            Track *e = &effects[i];
+            if (!e->clip.pcm) continue;
+            if (e->fading && (e->envelope -= 1.0f/441.0f) <= 0.0f) {
+                e->clip.pcm = NULL;
+                continue;
+            }
+            add(e, gains[e->clip.bus] * e->envelope, 0, &l, &r);
+        }
 
         /* Linked stereo detector. Night raises quieter passages and compresses
            peaks; wide retains the original dynamics with extra headroom. */
@@ -309,7 +333,7 @@ static DWORD WINAPI pump(void *context) {
         for (int n = 0; n < QUEUE; ++n) {
             WAVEHDR *h = &e->headers[i];
             if (h->dwFlags & WHDR_INQUEUE) break;
-            render(e->samples[i], BLOCK);
+            mix_render(e->samples[i], BLOCK);
             if (waveOutWrite(e->out, h, sizeof(*h)) != MMSYSERR_NOERROR) return 1;
             i = (i + 1) % QUEUE;
         }
@@ -425,7 +449,7 @@ void mix_name(int device, char *out, int size) {
 static void pump(ma_device *device, void *output_buffer, const void *input, ma_uint32 frames) {
     (void)device;
     (void)input;
-    render((int16_t *)output_buffer, frames);
+    mix_render((int16_t *)output_buffer, frames);
 }
 
 static void shutdown_endpoint(ma_device *device) {
