@@ -1,0 +1,353 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <mmsystem.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+#include "mixer.h"
+
+enum {
+    RATE = 44100, BLOCK = 441, QUEUE = 3,
+    SLOTS = 80, FIRST_VOICE = 7, EFFECTS = 10, VOICES = 3
+};
+
+typedef struct {
+    const unsigned char *pcm;
+    unsigned frames, channels, rate;
+} Clip;
+
+typedef struct {
+    Clip clip;
+    unsigned frame, fraction;
+    float envelope;
+    int fading;
+} Track;
+
+typedef struct {
+    float master, music, fx, voice;
+    int duck, range;
+} Levels;
+
+/* The audio thread never touches the file system or allocates memory.
+   Replacing a bank entry leaves the already playing clip valid. */
+static SRWLOCK mix_lock = SRWLOCK_INIT;
+static Clip bank[SLOTS];
+static Track score, effects[EFFECTS], voices[VOICES];
+static unsigned next_effect;
+static Levels levels = {1.0f, 1.0f, 1.0f, 1.0f, 1, 0};
+static Levels current;
+static float bed_gain = 1.0f, peak, compression = 1.0f;
+
+static unsigned u16(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned u32(const unsigned char *p) {
+    return u16(p) | (u16(p + 2) << 16);
+}
+
+static Clip read_wav(const unsigned char *data, int len) {
+    Clip clip = {0};
+    if (!data || len < 12 || memcmp(data, "RIFF", 4) || memcmp(data + 8, "WAVE", 4))
+        return clip;
+    unsigned riff = u32(data + 4);
+    if (riff < 4 || riff > (unsigned)len - 8) return clip;
+    const unsigned char *fmt = NULL, *samples = NULL;
+    unsigned size = 0, end = riff + 8;
+    for (unsigned pos = 12; pos + 8 <= end;) {
+        const unsigned char *tag = data + pos;
+        unsigned n = u32(tag + 4);
+        pos += 8;
+        if (n > end - pos) return clip;
+        if (!memcmp(tag, "fmt ", 4) && n >= 16) fmt = data + pos;
+        if (!memcmp(tag, "data", 4) && n) {
+            samples = data + pos;
+            size = n;
+        }
+        if (fmt && samples) break;
+        pos += n + (n & 1u); /* RIFF chunks are word-aligned, e.g. LIST/INFO. */
+    }
+    if (!fmt || !samples || u16(fmt) != WAVE_FORMAT_PCM || u16(fmt + 14) != 16)
+        return clip;
+    unsigned channels = u16(fmt + 2), rate = u32(fmt + 4);
+    if ((channels != 1 && channels != 2) || rate < 8000 || rate > 192000 ||
+        u16(fmt + 12) != channels * 2 || size % (channels * 2)) return clip;
+    clip.frames = size / (channels * 2);
+    clip.channels = channels;
+    clip.rate = rate;
+    clip.pcm = samples;
+    return clip;
+}
+
+void mix_load(int slot, const unsigned char *data, int len) {
+    if ((unsigned)slot >= SLOTS) return;
+    Clip clip = read_wav(data, len);
+    AcquireSRWLockExclusive(&mix_lock);
+    bank[slot] = clip;
+    ReleaseSRWLockExclusive(&mix_lock);
+}
+
+static void fade_voices(void) {
+    for (int i = 0; i < VOICES; ++i) voices[i].fading = 1;
+}
+
+void mix_stop_voice(void) {
+    AcquireSRWLockExclusive(&mix_lock);
+    fade_voices();
+    ReleaseSRWLockExclusive(&mix_lock);
+}
+
+void mix_play(int slot) {
+    if ((unsigned)slot >= SLOTS) return;
+    AcquireSRWLockExclusive(&mix_lock);
+    if (bank[slot].pcm) {
+        Track t = {0};
+        t.clip = bank[slot];
+        if (slot == 0) {
+            if (score.clip.pcm != t.clip.pcm) score = t;
+        } else if (slot < FIRST_VOICE) {
+            effects[next_effect++ % EFFECTS] = t;
+        } else {
+            fade_voices();
+            /* Keep a short tail even during rapid keyboard navigation. */
+            int index = 0;
+            for (int i = 0; i < VOICES; ++i) {
+                if (!voices[i].clip.pcm) { index = i; break; }
+                if (voices[i].envelope < voices[index].envelope) index = i;
+            }
+            voices[index] = t;
+        }
+    }
+    ReleaseSRWLockExclusive(&mix_lock);
+}
+
+static float level(float x) {
+    return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f;
+}
+
+void mix_levels(float master, float music, float fx, float voice, int duck, int range) {
+    Levels next = {level(master), level(music), level(fx), level(voice),
+                   duck != 0, range >= 0 && range <= 2 ? range : 0};
+    AcquireSRWLockExclusive(&mix_lock);
+    levels = next;
+    ReleaseSRWLockExclusive(&mix_lock);
+}
+
+/* Read little-endian PCM without requiring alignment of Rust's include_bytes! data. */
+static float sample(const unsigned char *p) {
+    int16_t s;
+    memcpy(&s, p, 2);
+    return (float)s * (1.0f / 32768.0f);
+}
+
+static void add(Track *t, float gain, int loop, float *left, float *right) {
+    const Clip *c = &t->clip;
+    if (!c->pcm) return;
+    unsigned stride = 2 * c->channels;
+    const unsigned char *p = c->pcm + t->frame * stride;
+    float l = sample(p), r = c->channels == 1 ? l : sample(p + 2);
+    if (t->fraction) {
+        const unsigned char *q = t->frame + 1 < c->frames ? p + stride : (loop ? c->pcm : p);
+        float f = (float)t->fraction / RATE;
+        l += (sample(q) - l) * f;
+        r = c->channels == 1 ? l : r + (sample(q + 2) - r) * f;
+    }
+    *left += l * gain;
+    *right += r * gain;
+    /* Use a rational phase accumulator so long loops don't drift. */
+    t->fraction += c->rate;
+    t->frame += t->fraction / RATE;
+    t->fraction %= RATE;
+    if (t->frame >= c->frames) {
+        if (loop) t->frame %= c->frames;
+        else t->clip.pcm = NULL;
+    }
+}
+
+static int16_t output(float x) {
+    /* Soft knee above -0.9 dBFS, no hard clipping when UI sounds overlap. */
+    float a = fabsf(x);
+    if (a > 0.9f) {
+        a = 1.0f - 0.1f / (1.0f + 10.0f * (a - 0.9f));
+        x = x < 0.0f ? -a : a;
+    }
+    return (int16_t)(x * 32767.0f);
+}
+
+static void render(int16_t *dst) {
+    AcquireSRWLockExclusive(&mix_lock);
+    /* Linear ramps over 10 ms also guarantee absolute silence at volume 0. */
+    const Levels start = current;
+    for (int frame = 0; frame < BLOCK; ++frame) {
+        float f = (float)(frame + 1) / BLOCK;
+        float master = start.master + f * (levels.master - start.master);
+        float music = start.music + f * (levels.music - start.music);
+        float fx = start.fx + f * (levels.fx - start.fx);
+        float voice = start.voice + f * (levels.voice - start.voice);
+        float l = 0.0f, r = 0.0f;
+        int speaking = 0;
+        for (int i = 0; i < VOICES; ++i) {
+            Track *v = &voices[i];
+            if (!v->clip.pcm) continue;
+            if (v->fading) {
+                v->envelope -= 1.0f / (RATE * 0.018f);
+                if (v->envelope <= 0.0f) { v->clip.pcm = NULL; continue; }
+            } else {
+                v->envelope = level(v->envelope + 1.0f / (RATE * 0.006f));
+                speaking = 1;
+            }
+            add(v, voice * v->envelope, 0, &l, &r);
+        }
+        int duck = speaking && levels.duck && voice > 0.001f;
+        float target = duck ? 0.30f : 1.0f;
+        bed_gain += (target - bed_gain) / (RATE * (duck ? 0.025f : 0.20f));
+        add(&score, music * bed_gain, 1, &l, &r);
+        for (int i = 0; i < EFFECTS; ++i) add(&effects[i], fx, 0, &l, &r);
+
+        /* Linked stereo detector. Night raises quieter passages and compresses
+           peaks; wide retains the original dynamics with extra headroom. */
+        float magnitude = fmaxf(fabsf(l), fabsf(r));
+        peak = fmaxf(magnitude, peak * 0.99985f);
+        float wanted = 0.86f;
+        if (levels.range == 1)
+            wanted = peak < 0.20f ? 1.45f : 0.25f + 0.24f / peak;
+        else if (levels.range == 0)
+            wanted = peak < 0.75f ? 1.0f : 0.40f + 0.45f / peak;
+        compression += (wanted - compression) * (wanted < compression ? 0.012f : 0.001f);
+        float gain = master * compression;
+        *dst++ = output(l * gain);
+        *dst++ = output(r * gain);
+    }
+    current = levels;
+    ReleaseSRWLockExclusive(&mix_lock);
+}
+
+int mix_count(void) {
+    return (int)waveOutGetNumDevs();
+}
+
+void mix_name(int device, char *out, int size) {
+    if (!out || size <= 0) return;
+    out[0] = 0;
+    WAVEOUTCAPSW caps;
+    const wchar_t *name = L"Системное устройство";
+    if (device != 0) {
+        if (device < 1 || device > mix_count() ||
+            waveOutGetDevCapsW((UINT_PTR)(device - 1), &caps, sizeof(caps)) != MMSYSERR_NOERROR)
+            return;
+        caps.szPname[MAXPNAMELEN - 1] = 0;
+        name = caps.szPname;
+    }
+    char utf8[MAXPNAMELEN * 4 + 1];
+    int n = WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8), NULL, NULL);
+    if (!n) return;
+    --n;
+    if (n >= size) {
+        n = size - 1;
+        while (n > 0 && (utf8[n] & 0xc0) == 0x80) --n;
+    }
+    memcpy(out, utf8, (size_t)n);
+    out[n] = 0;
+}
+
+/* The device lifetime is separate from the bank and playback cursors. */
+typedef struct {
+    int id, prepared;
+    HWAVEOUT out;
+    HANDLE thread, start, stop, ready;
+    WAVEHDR headers[QUEUE];
+    int16_t samples[QUEUE][BLOCK * 2];
+} Endpoint;
+
+static Endpoint *active;
+static SRWLOCK device_lock = SRWLOCK_INIT;
+
+static DWORD WINAPI pump(void *context) {
+    Endpoint *e = context;
+    HANDLE events[2] = {e->stop, e->ready};
+    WaitForSingleObject(e->start, INFINITE);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    int i = 0;
+    do {
+        /* An event can represent several completions. Refill in FIFO order. */
+        for (int n = 0; n < QUEUE; ++n) {
+            WAVEHDR *h = &e->headers[i];
+            if (h->dwFlags & WHDR_INQUEUE) break;
+            render(e->samples[i]);
+            if (waveOutWrite(e->out, h, sizeof(*h)) != MMSYSERR_NOERROR) return 1;
+            i = (i + 1) % QUEUE;
+        }
+    } while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1);
+    return 0;
+}
+
+static void shutdown_endpoint(Endpoint *e) {
+    if (!e) return;
+    if (e->thread) {
+        SetEvent(e->stop);
+        WaitForSingleObject(e->thread, INFINITE);
+        CloseHandle(e->thread);
+    }
+    if (e->out) {
+        waveOutReset(e->out);
+        for (int i = 0; i < e->prepared; ++i)
+            waveOutUnprepareHeader(e->out, &e->headers[i], sizeof(WAVEHDR));
+        waveOutClose(e->out);
+    }
+    if (e->ready) CloseHandle(e->ready);
+    if (e->stop) CloseHandle(e->stop);
+    if (e->start) CloseHandle(e->start);
+    HeapFree(GetProcessHeap(), 0, e);
+}
+
+static Endpoint *prepare_endpoint(int id) {
+    WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, RATE, RATE * 4, 4, 16, 0};
+    UINT index = id == 0 ? WAVE_MAPPER : (UINT)(id - 1);
+    Endpoint *e = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*e));
+    if (!e) return NULL;
+    e->id = id;
+    e->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    e->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    e->start = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!e->ready || !e->stop || !e->start) goto fail;
+    if (waveOutOpen(&e->out, index, &format, (DWORD_PTR)e->ready, 0,
+                    CALLBACK_EVENT) != MMSYSERR_NOERROR) goto fail;
+    for (int i = 0; i < QUEUE; ++i) {
+        WAVEHDR *h = &e->headers[i];
+        h->lpData = (LPSTR)e->samples[i];
+        h->dwBufferLength = sizeof(e->samples[i]);
+        if (waveOutPrepareHeader(e->out, h, sizeof(*h)) != MMSYSERR_NOERROR) goto fail;
+        ++e->prepared;
+    }
+    e->thread = CreateThread(NULL, 0, pump, e, 0, NULL);
+    if (e->thread) return e;
+fail:
+    shutdown_endpoint(e);
+    return NULL;
+}
+
+int mix_open(int device) {
+    if (device < 0 || device > mix_count()) return 0;
+    AcquireSRWLockExclusive(&device_lock);
+    if (active && active->id == device && WaitForSingleObject(active->thread, 0) == WAIT_TIMEOUT) {
+        ReleaseSRWLockExclusive(&device_lock);
+        return 1;
+    }
+    /* Leave a working device alone if the requested one cannot be opened. */
+    Endpoint *next = prepare_endpoint(device);
+    if (next) {
+        shutdown_endpoint(active);
+        active = next;
+        SetEvent(active->start);
+    }
+    ReleaseSRWLockExclusive(&device_lock);
+    return next != NULL;
+}
+
+void mix_close(void) {
+    AcquireSRWLockExclusive(&device_lock);
+    shutdown_endpoint(active);
+    active = NULL;
+    ReleaseSRWLockExclusive(&device_lock);
+}

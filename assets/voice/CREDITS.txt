@@ -1,0 +1,51 @@
+Русская озвучка интерфейса
+
+В этой папке находятся готовые реплики, синтезированные локально. При
+воспроизведении ничего не загружается из сети. Модели и движки синтеза
+в игру не входят. Голоса не имитируют актёров озвучивания аниме.
+
+Денис (корневая папка) и Дмитрий (dmitri/)
+  Piper 2023.11.14-2, нейросетевые голоса ru_RU-denis-medium
+  и ru_RU-dmitri-medium из набора piper-voices, версия v1.0.0.
+  Код Piper: MIT, Copyright (c) 2022 Michael Hansen.
+  https://github.com/rhasspy/piper/releases/tag/2023.11.14-2
+  Набор моделей: MIT, согласно описанию версии v1.0.0.
+  https://huggingface.co/rhasspy/piper-voices/tree/v1.0.0
+  Исходные датасеты: Nabu Casa, CC0 (по карточкам моделей).
+  https://github.com/NabuCasa/voice-datasets
+  https://creativecommons.org/publicdomain/zero/1.0/
+  https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/ru/ru_RU/denis/medium/MODEL_CARD
+  https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/ru/ru_RU/dmitri/medium/MODEL_CARD
+
+Екатерина (ekaterina/)
+  Silero TTS, пакет v5_cis_base, русский голос ru_ekaterina.
+  У этого пакета отдельная лицензия MIT (LICENSE_CIS).
+  https://github.com/snakers4/silero-models#text-to-speech
+  https://github.com/snakers4/silero-models/blob/master/LICENSE_CIS
+  https://models.silero.ai/models/tts/ru/v5_cis_base.pt
+
+Обработка: обрезка тишины, выравнивание громкости и плавные границы.
+Формат: WAV, моно, PCM 16 бит, 24 000 Гц.
+
+MIT License
+
+Copyright (c) 2022 Michael Hansen
+Copyright (c) 2025-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
