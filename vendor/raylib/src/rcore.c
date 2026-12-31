@@ -668,7 +668,8 @@ void InitWindow(int width, int height, const char *title)
 
     // Initialize platform
     //--------------------------------------------------------------
-    InitPlatform();
+    // YozakuraPC: avoid calling unloaded GL functions on a missing display/driver.
+    if (InitPlatform() != 0) return;
     //--------------------------------------------------------------
 
     // Initialize rlgl default data (buffers and shaders)

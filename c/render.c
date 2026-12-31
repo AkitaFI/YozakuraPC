@@ -18,7 +18,9 @@ static void texture(int i) {
  if(tex[i].id)return;
  Image img=LoadImageFromMemory(i<6?".png":".jpg",bytes[i],lengths[i]);
  if(!img.data)return;
+#ifndef __APPLE__
  if(i==2)SetWindowIcon(img);
+#endif
  tex[i]=LoadTextureFromImage(img);UnloadImage(img);
  GenTextureMipmaps(&tex[i]);SetTextureFilter(tex[i],TEXTURE_FILTER_TRILINEAR);
 }

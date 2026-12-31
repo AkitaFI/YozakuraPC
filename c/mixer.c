@@ -1,7 +1,30 @@
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#if defined(__APPLE__)
+#define MA_NO_RUNTIME_LINKING
+#define MA_ENABLE_ONLY_SPECIFIC_BACKENDS
+#define MA_ENABLE_COREAUDIO
+#endif
+/* Only use miniaudio's device layer. The game mixes its own embedded WAVs. */
+#define MA_NO_NULL
+#define MA_NO_DECODING
+#define MA_NO_ENCODING
+#define MA_NO_RESOURCE_MANAGER
+#define MA_NO_NODE_GRAPH
+#define MA_NO_ENGINE
+#define MA_NO_GENERATION
+#define MINIAUDIO_IMPLEMENTATION
+#include "external/miniaudio.h"
+#include <pthread.h>
+#include <stdlib.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -31,7 +54,15 @@ typedef struct {
 
 /* The audio thread never touches the file system or allocates memory.
    Replacing a bank entry leaves the already playing clip valid. */
+#if defined(_WIN32)
 static SRWLOCK mix_lock = SRWLOCK_INIT;
+static void lock_mix(void) { AcquireSRWLockExclusive(&mix_lock); }
+static void unlock_mix(void) { ReleaseSRWLockExclusive(&mix_lock); }
+#else
+static pthread_mutex_t mix_lock = PTHREAD_MUTEX_INITIALIZER;
+static void lock_mix(void) { pthread_mutex_lock(&mix_lock); }
+static void unlock_mix(void) { pthread_mutex_unlock(&mix_lock); }
+#endif
 static Clip bank[SLOTS];
 static Track score, effects[EFFECTS], voices[VOICES];
 static unsigned next_effect;
@@ -68,7 +99,7 @@ static Clip read_wav(const unsigned char *data, int len) {
         if (fmt && samples) break;
         pos += n + (n & 1u); /* RIFF chunks are word-aligned, e.g. LIST/INFO. */
     }
-    if (!fmt || !samples || u16(fmt) != WAVE_FORMAT_PCM || u16(fmt + 14) != 16)
+    if (!fmt || !samples || u16(fmt) != 1 /* PCM */ || u16(fmt + 14) != 16)
         return clip;
     unsigned channels = u16(fmt + 2), rate = u32(fmt + 4);
     if ((channels != 1 && channels != 2) || rate < 8000 || rate > 192000 ||
@@ -83,9 +114,9 @@ static Clip read_wav(const unsigned char *data, int len) {
 void mix_load(int slot, const unsigned char *data, int len) {
     if ((unsigned)slot >= SLOTS) return;
     Clip clip = read_wav(data, len);
-    AcquireSRWLockExclusive(&mix_lock);
+    lock_mix();
     bank[slot] = clip;
-    ReleaseSRWLockExclusive(&mix_lock);
+    unlock_mix();
 }
 
 static void fade_voices(void) {
@@ -93,14 +124,14 @@ static void fade_voices(void) {
 }
 
 void mix_stop_voice(void) {
-    AcquireSRWLockExclusive(&mix_lock);
+    lock_mix();
     fade_voices();
-    ReleaseSRWLockExclusive(&mix_lock);
+    unlock_mix();
 }
 
 void mix_play(int slot) {
     if ((unsigned)slot >= SLOTS) return;
-    AcquireSRWLockExclusive(&mix_lock);
+    lock_mix();
     if (bank[slot].pcm) {
         Track t = {0};
         t.clip = bank[slot];
@@ -119,7 +150,7 @@ void mix_play(int slot) {
             voices[index] = t;
         }
     }
-    ReleaseSRWLockExclusive(&mix_lock);
+    unlock_mix();
 }
 
 static float level(float x) {
@@ -129,9 +160,9 @@ static float level(float x) {
 void mix_levels(float master, float music, float fx, float voice, int duck, int range) {
     Levels next = {level(master), level(music), level(fx), level(voice),
                    duck != 0, range >= 0 && range <= 2 ? range : 0};
-    AcquireSRWLockExclusive(&mix_lock);
+    lock_mix();
     levels = next;
-    ReleaseSRWLockExclusive(&mix_lock);
+    unlock_mix();
 }
 
 /* Read little-endian PCM without requiring alignment of Rust's include_bytes! data. */
@@ -175,12 +206,12 @@ static int16_t output(float x) {
     return (int16_t)(x * 32767.0f);
 }
 
-static void render(int16_t *dst) {
-    AcquireSRWLockExclusive(&mix_lock);
-    /* Linear ramps over 10 ms also guarantee absolute silence at volume 0. */
+static void render(int16_t *dst, unsigned frames) {
+    lock_mix();
+    /* Linear ramps over one buffer (normally 10 ms) also guarantee absolute silence at volume 0. */
     const Levels start = current;
-    for (int frame = 0; frame < BLOCK; ++frame) {
-        float f = (float)(frame + 1) / BLOCK;
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        float f = (float)(frame + 1) / frames;
         float master = start.master + f * (levels.master - start.master);
         float music = start.music + f * (levels.music - start.music);
         float fx = start.fx + f * (levels.fx - start.fx);
@@ -220,9 +251,20 @@ static void render(int16_t *dst) {
         *dst++ = output(r * gain);
     }
     current = levels;
-    ReleaseSRWLockExclusive(&mix_lock);
+    unlock_mix();
 }
 
+static void copy_name(char *out, int size, const char *utf8) {
+    size_t n = strlen(utf8);
+    if (n >= (size_t)size) {
+        n = (size_t)size - 1;
+        while (n > 0 && (utf8[n] & 0xc0) == 0x80) --n;
+    }
+    memcpy(out, utf8, n);
+    out[n] = 0;
+}
+
+#if defined(_WIN32)
 int mix_count(void) {
     return (int)waveOutGetNumDevs();
 }
@@ -241,14 +283,7 @@ void mix_name(int device, char *out, int size) {
     }
     char utf8[MAXPNAMELEN * 4 + 1];
     int n = WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8), NULL, NULL);
-    if (!n) return;
-    --n;
-    if (n >= size) {
-        n = size - 1;
-        while (n > 0 && (utf8[n] & 0xc0) == 0x80) --n;
-    }
-    memcpy(out, utf8, (size_t)n);
-    out[n] = 0;
+    if (n) copy_name(out, size, utf8);
 }
 
 /* The device lifetime is separate from the bank and playback cursors. */
@@ -274,7 +309,7 @@ static DWORD WINAPI pump(void *context) {
         for (int n = 0; n < QUEUE; ++n) {
             WAVEHDR *h = &e->headers[i];
             if (h->dwFlags & WHDR_INQUEUE) break;
-            render(e->samples[i]);
+            render(e->samples[i], BLOCK);
             if (waveOutWrite(e->out, h, sizeof(*h)) != MMSYSERR_NOERROR) return 1;
             i = (i + 1) % QUEUE;
         }
@@ -351,3 +386,95 @@ void mix_close(void) {
     active = NULL;
     ReleaseSRWLockExclusive(&device_lock);
 }
+
+#else
+/* Enumerate once so menu indices remain stable. miniaudio owns the list until
+   the next enumeration or context shutdown. Default output does not require
+   enumeration to succeed. Device operations stay on the UI thread. */
+static ma_context context;
+static ma_device_info *outputs;
+static ma_uint32 output_count;
+static int context_ready;
+static ma_device *active;
+static int active_id;
+
+static int init_context(void) {
+    if (context_ready) return 1;
+    ma_context_config cfg = ma_context_config_init();
+    cfg.pulse.pApplicationName = "Mission: Yozakura Family";
+    if (ma_context_init(NULL, 0, &cfg, &context) != MA_SUCCESS) return 0;
+    context_ready = 1;
+    if (ma_context_get_devices(&context, &outputs, &output_count, NULL, NULL) != MA_SUCCESS) {
+        outputs = NULL;
+        output_count = 0;
+    }
+    return 1;
+}
+
+int mix_count(void) {
+    return init_context() ? (int)output_count : 0;
+}
+
+void mix_name(int device, char *out, int size) {
+    if (!out || size <= 0) return;
+    out[0] = 0;
+    if (device == 0) copy_name(out, size, "Системное устройство");
+    else if (device > 0 && device <= mix_count()) copy_name(out, size, outputs[device - 1].name);
+}
+
+static void pump(ma_device *device, void *output_buffer, const void *input, ma_uint32 frames) {
+    (void)device;
+    (void)input;
+    render((int16_t *)output_buffer, frames);
+}
+
+static void shutdown_endpoint(ma_device *device) {
+    if (!device) return;
+    ma_device_uninit(device);
+    free(device);
+}
+
+int mix_open(int device) {
+    if (device < 0 || !init_context() || (ma_uint32)device > output_count) return 0;
+    if (active && active_id == device && ma_device_is_started(active)) return 1;
+
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.pDeviceID = device ? &outputs[device - 1].id : NULL;
+    cfg.playback.format = ma_format_s16;
+    cfg.playback.channels = 2;
+    cfg.sampleRate = RATE;
+    cfg.periodSizeInFrames = BLOCK;
+    cfg.periods = QUEUE;
+    cfg.dataCallback = pump;
+
+    ma_device *next = malloc(sizeof(*next));
+    if (!next) return 0;
+    if (ma_device_init(&context, &cfg, next) != MA_SUCCESS) {
+        free(next);
+        return 0;
+    }
+    /* Don't let two callbacks advance the same music and voice cursors. */
+    if (active && ma_device_is_started(active) && ma_device_stop(active) != MA_SUCCESS) {
+        shutdown_endpoint(next);
+        return 0;
+    }
+    if (ma_device_start(next) != MA_SUCCESS) {
+        shutdown_endpoint(next);
+        if (active) ma_device_start(active);
+        return 0;
+    }
+    shutdown_endpoint(active);
+    active = next;
+    active_id = device;
+    return 1;
+}
+
+void mix_close(void) {
+    shutdown_endpoint(active);
+    active = NULL;
+    if (context_ready) ma_context_uninit(&context);
+    context_ready = 0;
+    outputs = NULL;
+    output_count = 0;
+}
+#endif

@@ -87,11 +87,27 @@ pub fn keyname(k: i32, pad: bool) -> String {
         340 => "Shift",
         341 => "Ctrl",
         342 => "Alt",
-        343 => "Win",
+        343 => {
+            if cfg!(target_os = "macos") {
+                "Cmd"
+            } else if cfg!(windows) {
+                "Win"
+            } else {
+                "Super"
+            }
+        }
         344 => "R Shift",
         345 => "R Ctrl",
         346 => "R Alt",
-        347 => "R Win",
+        347 => {
+            if cfg!(target_os = "macos") {
+                "R Cmd"
+            } else if cfg!(windows) {
+                "R Win"
+            } else {
+                "R Super"
+            }
+        }
         348 => "Menu",
         500 => "ЛКМ",
         501 => "ПКМ",
@@ -140,6 +156,7 @@ impl Row {
             "key" | "pad" => keyname(v, self.choices == "pad"),
             "act" => "Запустить".into(),
             "device" => device(v),
+            "monitor" => format!("{}  ·  {}", v + 1, monitor(v)),
             "mode" => unsafe {
                 let size = format!("{} × {}", ds_width(v), ds_height(v));
                 if ds_hz(v) > 0 {
@@ -191,6 +208,7 @@ pub fn catalogue() -> Vec<Vec<Row>> {
     let mut pages=vec![vec![
  r("mode","Режим экрана",1,"В окне|Без рамки|Полноэкранный","Полноэкранный режим меняет разрешение монитора. В окне размер ограничен рабочей областью."),
  Row{hi:unsafe{ds_count()-1},..r("res","Разрешение и частота",unsafe{ds_desktop()},"mode","В режиме без рамки это размер 3D-кадра. Частоту рабочего стола меняет только полноэкранный режим.")},
+ Row{hi:unsafe{ds_monitor_count()-1},..r("monitor","Монитор",unsafe{ds_monitor_current()},"monitor","Выберите экран, затем разрешение и частоту. Окно переместится после применения настроек.")},
  on("sync","Вертикальная синхронизация",1,"Убирает разрывы изображения. Может увеличивать задержку управления."),
  r("cap","Ограничение FPS",4,"Без лимита|30 FPS|40 FPS|45 FPS|60 FPS|75 FPS|90 FPS|120 FPS|144 FPS|165 FPS","Лимит кадров в секунду. На время измерения производительности ограничения снимаются."),
  bar("brightness","Яркость",100,50,150,5,"%","Яркость сада. 100 % соответствует исходному освещению сцены."),
@@ -231,7 +249,7 @@ pub fn catalogue() -> Vec<Vec<Row>> {
  r("voice","Голос",2,"Денис|Дмитрий|Екатерина","Три нейроголоса. Реплики синтезированы заранее и доступны без интернета."),
  bar("volume","Громкость речи",80,0,100,1,"%","Громкость реплик относительно общей громкости."),
  r("sample","Прослушать голос",0,"act","Прослушать тестовую фразу выбранным голосом, даже если озвучка меню отключена."),
- Row{hi:unsafe{mix_count()},..r("device","Устройство вывода",0,"device","Выход Windows для музыки, эффектов и речи. Переключается при применении.")},
+ Row{hi:unsafe{mix_count()},..r("device","Устройство вывода",0,"device","Системный выход для музыки, эффектов и речи. Переключается при применении.")},
  on("duck","Приглушать музыку",1,"Плавно уменьшает громкость музыки во время речи."),
  r("range","Динамический диапазон",0,"Обычный|Ночной|Широкий","Ночной режим уменьшает перепады громкости. Широкий сохраняет контраст звуков."),
  on("mute","Без звука в фоне",1,"При переключении в другое окно все звуки игры затихают."),
@@ -308,6 +326,32 @@ impl Config {
         let n = self.v("res");
         self.display = unsafe { [ds_width(n), ds_height(n), ds_hz(n)] };
     }
+    // A resolution index is valid only in the catalogue of its monitor.
+    pub fn select_display(&mut self, index: i32, desired: [i32; 3]) -> bool {
+        unsafe {
+            if ds_select_monitor(index) == 0 {
+                return false;
+            }
+            let mode = (0..ds_count())
+                .find(|&i| [ds_width(i), ds_height(i), ds_hz(i)] == desired)
+                .unwrap_or(ds_desktop());
+            self.set("monitor", index);
+            self.set("res", mode);
+            self.remember();
+            true
+        }
+    }
+    pub fn safe_window(&mut self) {
+        self.set("mode", 0);
+        if !self.select_display(0, [0; 3]) {
+            self.set("monitor", unsafe { ds_monitor_current() });
+            self.set("res", unsafe { ds_desktop() });
+            self.remember();
+        }
+        unsafe {
+            ds_apply(0, self.v("res"));
+        }
+    }
     pub fn read(p: &[Vec<Row>]) -> Self {
         let mut c = Self::defaults(p);
         if let Some(s) = fs::read(dir().join("settings.json"))
@@ -321,11 +365,9 @@ impl Config {
                     }
                 }
             }
-            unsafe {
-                let mi = (0..ds_count())
-                    .find(|&i| [ds_width(i), ds_height(i), ds_hz(i)] == s.display)
-                    .unwrap_or(ds_desktop());
-                c.set("res", mi);
+            if !c.select_display(c.v("monitor"), s.display) {
+                c.set("monitor", unsafe { ds_monitor_current() });
+                c.set("res", unsafe { ds_desktop() });
                 c.remember();
             }
         }
@@ -471,10 +513,18 @@ pub fn dir() -> PathBuf {
     if std::env::args().any(|a| a == "--verify") {
         return PathBuf::from(format!("verify-profile-{}", std::process::id()));
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("YozakuraPC")
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    #[cfg(windows)]
+    let base = absolute("LOCALAPPDATA");
+    #[cfg(target_os = "macos")]
+    let base = absolute("HOME").map(|p| p.join("Library/Application Support"));
+    #[cfg(target_os = "linux")]
+    let base = absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|p| p.join(".config")));
+    base.unwrap_or_else(std::env::temp_dir).join("YozakuraPC")
 }
 pub fn write(name: &str, c: &impl Serialize) -> io::Result<()> {
     let d = dir();

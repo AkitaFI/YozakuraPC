@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-/* Device 0 follows the default output selected by Windows on open.
+/* Call device functions from the UI thread. Device 0 opens the OS default.
    The remaining devices are numbered 1 through mix_count(), inclusive. */
 int mix_count(void);
 void mix_name(int device, char *out, int size);

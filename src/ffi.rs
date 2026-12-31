@@ -45,6 +45,15 @@ extern "C" {
     pub fn ds_width(i: i32) -> i32;
     pub fn ds_height(i: i32) -> i32;
     pub fn ds_hz(i: i32) -> i32;
+    pub fn ds_monitor_count() -> i32;
+    pub fn ds_monitor_current() -> i32;
+    pub fn ds_select_monitor(index: i32) -> i32;
+    fn ds_monitor_name(index: i32) -> *const c_char;
+    fn ds_gl_version() -> *const c_char;
+    fn ds_vendor() -> *const c_char;
+    pub fn ds_max_texture() -> i32;
+    pub fn GetRenderWidth() -> i32;
+    pub fn GetRenderHeight() -> i32;
     pub fn ds_gpu() -> *const c_char;
     pub fn ds_sync(v: i32);
     pub fn ds_apply(m: i32, i: i32) -> i32;
@@ -63,6 +72,9 @@ extern "C" {
     pub fn world_render(t: f32, w: i32, h: i32, p: *const i32) -> i32;
     pub fn world_present();
     pub fn world_free();
+    pub fn world_width() -> i32;
+    pub fn world_height() -> i32;
+    pub fn world_limits() -> i32;
 }
 pub unsafe fn embed() {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
@@ -76,6 +88,36 @@ pub fn gpu() -> String {
             .unwrap_or("OpenGL")
             .to_string()
     }
+}
+pub fn monitor(n: i32) -> String {
+    unsafe {
+        CStr::from_ptr(ds_monitor_name(n))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+pub fn driver() -> String {
+    unsafe {
+        format!(
+            "{}  ·  OpenGL {}  ·  макс. текстура {} px",
+            CStr::from_ptr(ds_vendor()).to_string_lossy(),
+            CStr::from_ptr(ds_gl_version()).to_string_lossy(),
+            ds_max_texture()
+        )
+    }
+}
+pub fn limits() -> String {
+    let flags = unsafe { world_limits() };
+    [
+        (1, "снижен масштаб"),
+        (2, "без свечения"),
+        (4, "без постобработки"),
+        (8, "упрощённый свет"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, s)| (flags & bit != 0).then_some(s))
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 pub fn device(n: i32) -> String {
     if n == 0 {

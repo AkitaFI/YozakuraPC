@@ -1,0 +1,52 @@
+name: Desktop builds
+on:
+  push:
+    branches: [main, desktop-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install X11 and Mesa
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dri xvfb xauth
+      - run: sh scripts/linux.sh
+      - name: Verify menu, rollback, garden and shader rendering
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          mkdir target/verify
+          cd target/verify
+          xvfb-run -a -s "-screen 0 1600x900x24" ../dist/Linux/YozakuraPC --verify
+          cat verified.txt
+          grep -q 'Limits: 0x0' verified.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linux
+          path: target/YozakuraPC-Linux-*.tar.gz
+          if-no-files-found: error
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS
+          path: target/YozakuraPC-macOS-Universal.zip
+          if-no-files-found: error
+      - name: Run the packaged app with the runner's OpenGL driver
+        run: |
+          mkdir target/verify
+          cd target/verify
+          ../dist/macOS/YozakuraPC.app/Contents/MacOS/YozakuraPC --verify
+          cat verified.txt
+          grep -q 'Limits: 0x0' verified.txt

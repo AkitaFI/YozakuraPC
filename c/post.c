@@ -8,7 +8,11 @@
 extern void garden_draw(float time, float aspect, float fov, int textures, int shadows,
                         int reflections, int shaders, int distance, int foliage,
                         int effects, int motion);
-__declspec(dllimport) void __stdcall glGetIntegerv(unsigned int name, int *value);
+extern int garden_limited(void);
+extern int ds_max_texture(void);
+
+// Flags exported by world_limits(). Requested settings are never overwritten.
+enum { REDUCED_SIZE = 1, NO_BLOOM = 2, NO_POST = 4, SIMPLE_LIGHTING = 8 };
 
 /* Bright pass and a separable nine-tap Gaussian, at one quarter resolution.
    The paired taps use bilinear filtering; no read/write feedback on the FBO. */
@@ -106,7 +110,7 @@ static const char finish_fs[] =
 "                 vec3(loss.r+.72*loss.b,loss.g+.56*loss.b,0.));\n"
 "    return pow(clamp(src+.68*adjust,0.,1.),vec3(1./2.2));\n"
 "}\n"
-"float noise(vec2 p) {\n"
+"float filmNoise(vec2 p) {\n"
 "    vec3 q = fract(vec3(p,mod(fx.w,4096.))*vec3(.1031,.1030,.0973));\n"
 "    q += dot(q,q.yzx+33.33);\n"
 "    return fract((q.x+q.y)*q.z)-.5;\n"
@@ -127,7 +131,7 @@ static const char finish_fs[] =
 "    c = assist(c,options.x)*tone.y;\n"
 "    vec2 radial = fragTexCoord*2.-1.;\n"
 "    c *= 1.-tone.w*smoothstep(.12,1.8,dot(radial,radial));\n"
-"    if (fx.z>0.) c += fx.z*noise(floor(gl_FragCoord.xy));\n"
+"    if (fx.z>0.) c += fx.z*filmNoise(floor(gl_FragCoord.xy));\n"
 "    finalColor = vec4(clamp(c,0.,1.),1.);\n"
 "}\n";
 
@@ -135,10 +139,21 @@ static struct {
     RenderTexture2D scene, bright, scratch;
     Shader finish, blur;
     int tone_loc, fx_loc, options_loc, glow_loc, axis_loc;
-    int max_size, ready;
+    int max_size, ready, initialized, limits;
+    int requested_w, requested_h, requested_bloom;
+    float direct_time;
+    int direct_params[9];
     float tone[4], fx[4];
     int options[2];
 } post;
+
+int world_limits(void) { return post.limits; }
+int world_width(void) {
+    return post.scene.id ? post.scene.texture.width : (post.ready ? GetRenderWidth() : 0);
+}
+int world_height(void) {
+    return post.scene.id ? post.scene.texture.height : (post.ready ? GetRenderHeight() : 0);
+}
 
 static void release_target(RenderTexture2D *target) {
     if (target->id) UnloadRenderTexture(*target);
@@ -159,23 +174,31 @@ void world_free(void) {
     memset(&post, 0, sizeof(post));
 }
 
-static int prepare(void) {
-    if (post.finish.id) return 1;
-    glGetIntegerv(0x0D33 /* GL_MAX_TEXTURE_SIZE */, &post.max_size);
+static void prepare(void) {
+    if (post.initialized) return;
+    post.initialized = 1;
+    post.max_size = ds_max_texture();
+    if (post.max_size <= 0) post.max_size = 2048;
     post.finish = LoadShaderFromMemory(NULL, finish_fs);
-    post.blur = LoadShaderFromMemory(NULL, bloom_fs);
-    if (IsShaderValid(post.finish) && IsShaderValid(post.blur) &&
-        post.finish.id != rlGetShaderIdDefault() && post.blur.id != rlGetShaderIdDefault()) {
+    if (IsShaderValid(post.finish) && post.finish.id != rlGetShaderIdDefault()) {
         post.tone_loc = GetShaderLocation(post.finish, "tone");
         post.fx_loc = GetShaderLocation(post.finish, "fx");
         post.options_loc = GetShaderLocation(post.finish, "options");
         post.glow_loc = GetShaderLocation(post.finish, "glow");
-        post.axis_loc = GetShaderLocation(post.blur, "axis");
         if (post.tone_loc >= 0 && post.fx_loc >= 0 && post.options_loc >= 0 &&
-            post.glow_loc >= 0 && post.axis_loc >= 0) return 1;
+            post.glow_loc >= 0) {
+            post.blur = LoadShaderFromMemory(NULL, bloom_fs);
+            if (IsShaderValid(post.blur) && post.blur.id != rlGetShaderIdDefault()) {
+                post.axis_loc = GetShaderLocation(post.blur, "axis");
+                if (post.axis_loc >= 0) return;
+            }
+            release_shader(post.blur);
+            post.blur = (Shader){0};
+            return;
+        }
     }
-    world_free();
-    return 0;
+    release_shader(post.finish);
+    post.finish = (Shader){0};
 }
 
 static int ensure_target(RenderTexture2D *target, int width, int height) {
@@ -212,19 +235,65 @@ static int bounded(int n, int lo, int hi) {
     return n < lo ? lo : (n > hi ? hi : n);
 }
 
+// Cache negative results too. Retrying a rejected 8K target on every frame
+// can exhaust VRAM and hide any benefit of the lower-resolution fallback.
+static void prepare_targets(int width, int height, int bloom) {
+    if (post.requested_w == width && post.requested_h == height &&
+        post.requested_bloom == bloom) return;
+    post.requested_w = width;
+    post.requested_h = height;
+    post.requested_bloom = bloom;
+    post.limits = post.finish.id ? 0 : NO_POST;
+    release_target(&post.bright);
+    release_target(&post.scratch);
+
+    int edge = width > height ? width : height;
+    int limit = edge < post.max_size ? edge : post.max_size;
+    for (;;) {
+        double scale = (double)limit / edge;
+        int w = (int)fmax(1., round(width * scale));
+        int h = (int)fmax(1., round(height * scale));
+        if (ensure_target(&post.scene, w, h)) {
+            if (limit < edge) post.limits |= REDUCED_SIZE;
+            if (!bloom) return;
+            w = (w + 3)/4;
+            h = (h + 3)/4;
+            if (post.blur.id && ensure_target(&post.bright, w, h) &&
+                ensure_target(&post.scratch, w, h)) return;
+            release_target(&post.bright);
+            release_target(&post.scratch);
+            post.limits |= NO_BLOOM;
+            return;
+        }
+        if (limit <= 320) break;
+        limit = bounded(limit / 2, 320, limit);
+    }
+    // A driver can expose render targets yet reject every attachment format.
+    // In that case draw the garden to the back buffer, before the HUD.
+    post.limits |= NO_POST | (bloom ? NO_BLOOM : 0);
+}
+
+static void draw_scene(float time, float aspect, const int *p) {
+    garden_draw(time, aspect, (float)p[0], p[1], p[2], p[3], p[4],
+                bounded(p[5], 0, 3), bounded(p[6], 0, 3), bounded(p[7], -1, 3), p[8]);
+    if (garden_limited()) post.limits |= SIMPLE_LIGHTING;
+}
+
 int world_render(float time, int width, int height, const int *p) {
     post.ready = 0;
-    if (!p || width <= 0 || height <= 0 || !IsWindowReady() || !prepare()) return 0;
-    if (width > post.max_size || height > post.max_size) return 0;
-    if (!ensure_target(&post.scene, width, height)) return 0;
+    if (!p || width <= 0 || height <= 0 || !IsWindowReady()) return 0;
+    prepare();
     int bloom = bounded(p[10], 0, 3);
-    if (bloom) {
-        int w = (width + 3)/4, h = (height + 3)/4;
-        if (!ensure_target(&post.bright, w, h) || !ensure_target(&post.scratch, w, h)) return 0;
-    } else if (post.bright.id || post.scratch.id) {
-        release_target(&post.bright);
-        release_target(&post.scratch);
+    prepare_targets(width, height, bloom != 0);
+    if (!post.scene.id) {
+        post.direct_time = time;
+        memcpy(post.direct_params, p, sizeof(post.direct_params));
+        post.ready = 1;
+        return 1;
     }
+    width = post.scene.texture.width;
+    height = post.scene.texture.height;
+    if (post.limits & NO_BLOOM) bloom = 0;
     post.tone[0] = (float)bounded(p[12], 0, 100)*.01f;
     post.tone[1] = (float)bounded(p[13], 50, 150)*.01f;
     post.tone[2] = (float)bounded(p[14], 0, 150)*.01f;
@@ -238,8 +307,7 @@ int world_render(float time, int width, int height, const int *p) {
 
     BeginTextureMode(post.scene);
     ClearBackground(BLACK);
-    garden_draw(time, (float)width/(float)height, (float)p[0], p[1], p[2], p[3],
-                p[4], bounded(p[5], 0, 3), bounded(p[6], 0, 3), bounded(p[7], -1, 3), p[8]);
+    draw_scene(time, (float)width/(float)height, p);
     EndTextureMode();
 
     if (bloom) {
@@ -254,17 +322,24 @@ int world_render(float time, int width, int height, const int *p) {
 
 void world_present(void) {
     if (!post.ready) return;
-    BeginShaderMode(post.finish);
-    SetShaderValue(post.finish, post.tone_loc, post.tone, SHADER_UNIFORM_VEC4);
-    SetShaderValue(post.finish, post.fx_loc, post.fx, SHADER_UNIFORM_VEC4);
-    SetShaderValue(post.finish, post.options_loc, post.options, SHADER_UNIFORM_IVEC2);
-    if (post.fx[1] > 0.0f) SetShaderValueTexture(post.finish, post.glow_loc, post.bright.texture);
-    // Keep the camera projection intact if the selected canvas and screen differ.
     float w = (float)GetScreenWidth(), h = (float)GetScreenHeight();
+    if (w <= 0 || h <= 0) return;
+    if (!post.scene.id) {
+        draw_scene(post.direct_time, w/h, post.direct_params);
+        return;
+    }
+    if (post.finish.id) {
+        BeginShaderMode(post.finish);
+        SetShaderValue(post.finish, post.tone_loc, post.tone, SHADER_UNIFORM_VEC4);
+        SetShaderValue(post.finish, post.fx_loc, post.fx, SHADER_UNIFORM_VEC4);
+        SetShaderValue(post.finish, post.options_loc, post.options, SHADER_UNIFORM_IVEC2);
+        if (post.fx[1] > 0.0f) SetShaderValueTexture(post.finish, post.glow_loc, post.bright.texture);
+    }
+    // Keep the camera projection intact if the selected canvas and screen differ.
     float tw = (float)post.scene.texture.width, th = (float)post.scene.texture.height;
     float fit = fminf(w/tw, h/th);
     Rectangle src = {0, 0, tw, -th};
     Rectangle dst = {(w - tw*fit)*.5f, (h - th*fit)*.5f, tw*fit, th*fit};
     DrawTexturePro(post.scene.texture, src, dst, (Vector2){0,0}, 0, WHITE);
-    EndShaderMode();
+    if (post.finish.id) EndShaderMode();
 }

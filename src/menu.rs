@@ -115,6 +115,7 @@ struct App {
     frames: Vec<f32>,
     lastframe: f32,
     gpu: String,
+    driver: String,
     hud: bool,
     bench: bool,
 }
@@ -198,10 +199,7 @@ impl App {
                 }
             }
             if ds_apply(cfg.v("mode"), cfg.v("res")) == 0 {
-                cfg.set("mode", 0);
-                cfg.set("res", ds_desktop());
-                cfg.remember();
-                ds_apply(0, ds_desktop());
+                cfg.safe_window();
                 notice = "Выбран безопасный оконный режим".into()
             }
             if !test && mix_open(cfg.v("device")) == 0 {
@@ -255,6 +253,7 @@ impl App {
             frames: vec![],
             lastframe: 0.,
             gpu: gpu(),
+            driver: driver(),
             hud: true,
             bench: false,
         };
@@ -335,7 +334,15 @@ impl App {
             }
             return;
         }
-        self.cfg.adjust(r, d);
+        if r.k == "monitor" {
+            let next = (self.v("monitor") + d).rem_euclid(unsafe { ds_monitor_count() });
+            if next != self.v("monitor") && !self.cfg.select_display(next, [0; 3]) {
+                self.note("Монитор недоступен");
+                return;
+            }
+        } else {
+            self.cfg.adjust(r, d);
+        }
         if self.tab == 1 && r.k != "preset" {
             self.cfg.set("preset", 4)
         }
@@ -351,18 +358,25 @@ impl App {
         }
         play(1)
     }
-    fn restore(&mut self) {
+    fn restore(&mut self) -> bool {
+        let restored = self
+            .saved
+            .select_display(self.saved.v("monitor"), self.saved.display)
+            && unsafe { ds_apply(self.saved.v("mode"), self.saved.v("res")) != 0 };
+        if !restored {
+            self.saved.safe_window();
+        }
         unsafe {
-            ds_apply(self.saved.v("mode"), self.saved.v("res"));
             ds_sync(self.saved.v("sync"));
             if !self.silent {
                 mix_open(self.saved.v("device"));
             }
         }
-        for k in ["mode", "res", "device"] {
+        for k in ["monitor", "mode", "res", "device"] {
             self.cfg.set(k, self.saved.v(k))
         }
         self.cfg.remember();
+        restored
     }
     fn commit(&mut self) {
         self.dialog = None;
@@ -381,7 +395,9 @@ impl App {
     fn apply(&mut self) {
         let m = self.v("mode");
         let r = self.v("res");
-        let screen = self.saved.v("mode") != m || self.saved.v("res") != r;
+        let screen = self.saved.v("mode") != m
+            || self.saved.display != self.cfg.display
+            || self.saved.v("monitor") != self.v("monitor");
         unsafe {
             if screen && ds_apply(m, r) == 0 {
                 self.note("Режим экрана недоступен");
@@ -517,6 +533,12 @@ impl App {
                     Confirm => self.commit(),
                     Discard => {
                         self.cfg = self.saved.clone();
+                        if !self
+                            .cfg
+                            .select_display(self.saved.v("monitor"), self.saved.display)
+                        {
+                            self.restore();
+                        }
                         self.go(self.from);
                         play(3)
                     }
@@ -526,6 +548,9 @@ impl App {
                                 self.cfg.set(&r.k, r.init)
                             }
                         }
+                        if self.tab == 0 && !self.cfg.select_display(self.v("monitor"), [0; 3]) {
+                            self.cfg.select_display(0, [0; 3]);
+                        }
                         self.cfg.remember();
                         play(2)
                     }
@@ -533,8 +558,11 @@ impl App {
                 }
             } else {
                 if d == Confirm {
-                    self.restore();
-                    self.note("Предыдущий режим восстановлен")
+                    if self.restore() {
+                        self.note("Предыдущий режим восстановлен")
+                    } else {
+                        self.note("Выбран безопасный оконный режим")
+                    }
                 }
                 play(3)
             }
@@ -678,7 +706,10 @@ impl App {
                 }
             }
         }
-        let r = self.all[self.tab][self.row].clone();
+        let mut r = self.all[self.tab][self.row].clone();
+        if r.k == "res" {
+            r.hi = unsafe { ds_count() - 1 };
+        }
         let y = 168. + (self.row - self.first) as f32 * 52.;
         let line = a.at(421., y, 925., 49.);
         if r.slider() && (self.drag || a.click && line && a.x >= 966. && a.x < 1206.) {
@@ -1012,7 +1043,16 @@ impl App {
         rect(88., 720., 1268., 1., 0xede1fd5d);
         hint(89., 759., &self.saved.key(0, self.pad), "Выбрать");
         hint(310., 759., &self.saved.key(1, self.pad), "Выход");
-        spaced("PC     /     0.2.0", 1352., 759., 13., 200., SUB, 5, 1.8);
+        spaced(
+            concat!("PC     /     ", env!("CARGO_PKG_VERSION")),
+            1352.,
+            759.,
+            13.,
+            200.,
+            SUB,
+            5,
+            1.8,
+        );
     }
     fn settings(&mut self, a: &Input) {
         self.background(7);
@@ -1032,11 +1072,12 @@ impl App {
             format!(
                 "{}   /   {} × {}",
                 self.gpu,
-                GetScreenWidth(),
-                GetScreenHeight()
+                GetRenderWidth(),
+                GetRenderHeight()
             )
         };
-        txt(&hw, 1366., 86., 16., 560., SUB, 5);
+        txt(&hw, 1366., 72., 16., 650., LIGHT, 5);
+        txt(&self.driver, 1366., 100., 14., 650., SUB, 5);
         rect(67., 136., 1302., 1., LINE);
         for (i, (s, icon_id)) in TABS.iter().enumerate() {
             let y = 168. + i as f32 * 61.;
@@ -1360,7 +1401,8 @@ impl App {
             let avg = f.len() as f32 / f.iter().sum::<f32>();
             let n = f.len().div_ceil(100);
             let low = n as f32 / f[..n].iter().sum::<f32>();
-            let (w, h) = self.cfg.render_size();
+            let (w, h) = unsafe { (world_width(), world_height()) };
+            txt(&limits(), 720., 463., 16., 680., PINK, 2);
             let s = format!(
                 "{}    /    {} × {}    /    {}",
                 self.gpu,
@@ -1529,10 +1571,14 @@ pub fn run() {
     unsafe {
         let test = std::env::args().any(|a| a == "--verify");
         SetTraceLogLevel(4);
-        SetConfigFlags(0x80 | 0x100);
+        // Hidden until the first frame, keep polling while minimised; Retina on Cocoa.
+        SetConfigFlags(0x80 | 0x100 | if cfg!(target_os = "macos") { 0x2000 } else { 0 });
         InitWindow(1280, 720, c"Mission: Yozakura Family".as_ptr());
         if !IsWindowReady() {
-            return;
+            eprintln!(
+                "Не удалось открыть окно. Проверьте графический сеанс и поддержку OpenGL 3.3."
+            );
+            std::process::exit(1);
         }
         SetExitKey(0);
         ds_init();
@@ -1695,8 +1741,13 @@ fn verify(app: &mut App) {
     snap(app, "09-Benchmark");
     let avg = app.frames.len() as f32 / app.frames.iter().sum::<f32>();
     let log = format!(
-        "GPU: {}. Rendered {} frames. Mean FPS: {:.1}. {} display modes. Screen: {:?}.",
+        "GPU: {}. {}. Actual: {}x{}. Limits: {:#x} {}. Rendered {} frames. Mean FPS: {:.1}. {} display modes. Screen: {:?}.",
         app.gpu,
+        app.driver,
+        unsafe { world_width() },
+        unsafe { world_height() },
+        unsafe { world_limits() },
+        limits(),
         app.frames.len(),
         avg,
         unsafe { ds_count() },

@@ -3,46 +3,72 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     let vendor =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("vendor/raylib/src");
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let mut ray = cc::Build::new();
-    ray.include(&vendor)
-        .include(vendor.join("external/glfw/include"))
-        .flag("/std:c11")
-        .flag("/utf-8")
-        .flag("/bigobj")
-        .define("PLATFORM_DESKTOP", None)
-        .define("GRAPHICS_API_OPENGL_33", None)
-        .define("_CRT_SECURE_NO_WARNINGS", None)
-        .warnings(false)
-        .opt_level(2);
-    for unit in [
-        "rcore",
-        "rglfw",
-        "rshapes",
-        "rtextures",
-        "rtext",
-        "rmodels",
-        "utils",
-    ] {
+    let mut game = cc::Build::new();
+    for b in [&mut ray, &mut game] {
+        b.include(&vendor)
+            .include(vendor.join("external/glfw/include"))
+            .define("PLATFORM_DESKTOP", None)
+            .define("GRAPHICS_API_OPENGL_33", None)
+            .opt_level(2);
+        match os.as_str() {
+            "windows" => {
+                b.flag("/std:c11")
+                    .flag("/utf-8")
+                    .flag("/bigobj")
+                    .define("_CRT_SECURE_NO_WARNINGS", None);
+            }
+            "macos" => {
+                b.flag("-std=gnu11").define("GL_SILENCE_DEPRECATION", None);
+            }
+            "linux" => {
+                b.flag("-std=gnu11").define("_GLFW_X11", None);
+            }
+            _ => panic!("Unsupported operating system: {os}"),
+        }
+    }
+    ray.warnings(false);
+    for unit in ["rcore", "rshapes", "rtextures", "rtext", "rmodels", "utils"] {
         ray.file(vendor.join(format!("{unit}.c")));
     }
-    let mut c = cc::Build::new();
-    c.include(&vendor)
-        .flag("/std:c11")
-        .flag("/utf-8")
-        .opt_level(2);
-    for unit in ["render", "display", "mixer", "garden", "post"] {
-        c.file(format!("c/{unit}.c"));
+    // GLFW embeds Cocoa code; only this translation unit needs Objective-C.
+    if os == "macos" {
+        ray.file("c/rglfw.m");
+    } else {
+        ray.file(vendor.join("rglfw.c"));
     }
-    c.compile("yozakura");
+    for unit in ["render", "display", "mixer", "garden", "post"] {
+        game.file(format!("c/{unit}.c"));
+    }
+    game.compile("yozakura");
     ray.compile("raylib");
-    for lib in [
-        "opengl32", "winmm", "gdi32", "user32", "shell32", "ole32", "advapi32", "kernel32",
-    ] {
+    let libs: &[&str] = match os.as_str() {
+        "windows" => &[
+            "opengl32", "winmm", "gdi32", "user32", "shell32", "ole32", "advapi32", "kernel32",
+        ],
+        "linux" => &["GL", "X11", "dl", "pthread", "m", "rt"],
+        "macos" => &[
+            "objc",
+            "framework=Cocoa",
+            "framework=OpenGL",
+            "framework=CoreVideo",
+            "framework=IOKit",
+            "framework=CoreAudio",
+            "framework=CoreFoundation",
+            "framework=AudioToolbox",
+            "framework=AudioUnit",
+            "framework=CoreGraphics",
+        ],
+        _ => unreachable!(),
+    };
+    for lib in libs {
         println!("cargo:rustc-link-lib={lib}");
     }
     for dir in ["c", "assets", "vendor/raylib"] {
         println!("cargo:rerun-if-changed={dir}");
     }
+    #[cfg(windows)]
     winresource::WindowsResource::new()
         .set_icon("assets/app.ico")
         .set("ProductName", "Mission: Yozakura Family")

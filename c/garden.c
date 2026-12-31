@@ -21,6 +21,8 @@ typedef struct { GV *v; int n,cap; Mesh mesh; } Batch;
 static Batch parts[GROUPS];
 static Material material;
 static int batch,mode,initialized;
+static int simpleMaterial, noShadowMap;
+int garden_limited(void) { return simpleMaterial || noShadowMap; }
 static unsigned random_state;
 static unsigned char *shadow;
 static int uStage,uEye,uFront,uRight,uUp,uQuality,uTime,uMore;
@@ -455,7 +457,7 @@ static void upload(int index) {
         memcpy(m->normals+i*3,&v->extra,sizeof(P));
         memcpy(m->colors+4*i,&v->c,sizeof(Color));
         m->texcoords[i*2]=v->kind;m->texcoords[i*2+1]=v->t;
-        if(i%3==0&&(index==LAND||index==BRIDGE||index==TREE||index==TEMPLE)&&v->kind!=LIT)
+        if(shadow&&i%3==0&&(index==LAND||index==BRIDGE||index==TREE||index==TEMPLE)&&v->kind!=LIT)
             shadow_tri(v->p,v[1].p,v[2].p);
     }
     free(b->v);b->v=NULL;
@@ -490,8 +492,8 @@ static const char *garden_fs =
 "uniform int traceSun; uniform vec4 canopy[66];\n"
 "float sat(float v){return clamp(v,0.,1.);}\n"
 "float hash(vec2 p){vec3 q=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}\n"
-"float noise2(vec2 p){vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y);}\n"
-"float fb(vec2 p){float f=.56*noise2(p)+.28*noise2(p*2.12+4.);if(quality.w>0.5)f+=.13*noise2(p*4.1-12.);if(quality.w>1.5)f+=.065*noise2(p*8.7+2.);return f;}\n"
+"float gardenNoise(vec2 p){vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y);}\n"
+"float fb(vec2 p){float f=.56*gardenNoise(p)+.28*gardenNoise(p*2.12+4.);if(quality.w>0.5)f+=.13*gardenNoise(p*4.1-12.);if(quality.w>1.5)f+=.065*gardenNoise(p*8.7+2.);return f;}\n"
 "const vec3 sun=vec3(-.146,.183,-.972);\n"
 "vec3 skies(vec3 ray){\n"
 " float y=max(0.,ray.y); float d=length(ray-sun);\n"
@@ -510,7 +512,7 @@ static const char *garden_fs =
 " v+=vec3(.123,.115,.072)*exp(-21.*abs(d-.061));\n"
 " for(int i=0;i<4;i++){float f=float(i); if(f>more.y+.9)break;\n"
 "  float u=ray.x/max(.53,-ray.z)*3.7+f*22.8;\n"
-"  float h=.021+.15*noise2(vec2(u,65.))+noise2(vec2(u*4.2,18.))*.043+noise2(vec2(u*23.,8.))*.008-.021*f;\n"
+"  float h=.021+.15*gardenNoise(vec2(u,65.))+gardenNoise(vec2(u*4.2,18.))*.043+gardenNoise(vec2(u*23.,8.))*.008-.021*f;\n"
 "  h+=.11*abs(ray.x);h-=.065*exp(-11.*abs(ray.x+.146));\n"
 "  vec3 col=mix(vec3(.736,.379,.497),vec3(.31,.233,.414),f*.25)+vec3(.164,.11,.064)*exp(-4.*d);\n"
 "  col=mix(col,vec3(.997,.626,.531),.46*sat((h-y)*6.));v=mix(v,col,1.-smoothstep(h-.0011,h+.0011,y));}\n"
@@ -577,8 +579,8 @@ static const char *garden_fs =
 "}\n"
 "vec3 pond(vec3 c,vec3 ray){\n"
 " float h=max(.001,-ray.y); vec2 r=ray.xz*eye.y/h+eye.xz;float t=seconds;\n"
-" vec2 p=r*vec2(1.2,10.9);float w=noise2(p+vec2(.32*t,.78*t));\n"
-" if(quality.w>0.) w+=.46*noise2(p*1.78-vec2(.4*t,.62*t));\n"
+" vec2 p=r*vec2(1.2,10.9);float w=gardenNoise(p+vec2(.32*t,.78*t));\n"
+" if(quality.w>0.) w+=.46*gardenNoise(p*1.78-vec2(.4*t,.62*t));\n"
 " float suntrail=exp(-24.*abs(ray.x+.146+(w-.67)*.103))*exp(-4.*abs(ray.y+.183));\n"
 " float gloss=smoothstep(.73,1.02,w+.081*sin(r.y*5.6+t));\n"
 " vec3 water=mix(vec3(.65,.334,.454),vec3(.12,.16,.308),smoothstep(.05,.48,h));\n"
@@ -603,9 +605,9 @@ static const char *garden_fs =
 "   if(length(pt*vec2(1.,1.48+.52*cos(seconds*1.19+seed)))>.89)discard;}\n"
 " if(quality.x>.5&&kind<5.5){\n"
 "   vec2 coord=p.xz+vec2(p.y*.241,p.y*.93);if(kind==1.)coord*=vec2(13.,2.6);else coord*=4.5;\n"
-"   float noise=noise2(coord)-.5;if(quality.x>1.5)noise+=.47*(noise2(coord*3.93)-.5);\n"
-"   if(quality.x>2.5)noise+=.23*(noise2(coord*11.72)-.5);\n"
-"   color*=1.+noise*(kind==1.?.13:.17);}\n"
+"   float variation=gardenNoise(coord)-.5;if(quality.x>1.5)variation+=.47*(gardenNoise(coord*3.93)-.5);\n"
+"   if(quality.x>2.5)variation+=.23*(gardenNoise(coord*11.72)-.5);\n"
+"   color*=1.+variation*(kind==1.?.13:.17);}\n"
 " if(kind!=6.&&kind!=8.){float oc=shade(p);color*=mix(vec3(1.),traceSun!=0?vec3(.577,.608,.783):vec3(.653,.671,.809),oc);}\n"
 " if(kind==6.)color+=vec3(.065,.028,.012)*sin(seconds*2.4+p.x);\n"
 " if(quality.w>0.){float k=exp(-4.9*length(ray-sun));color+=vec3(.95,.46,.25)*k*.39;}\n"
@@ -615,20 +617,15 @@ static const char *garden_fs =
 "}\n";
 
 
-void garden_init(void) {
-    if(initialized) return;
-    random_state=3377132u;
-    canopyCount=0;
-    shadow=(unsigned char*)calloc(MAP_N*MAP_N,1);
-    make_garden();
-    for(int i=0;i<GROUPS;i++)upload(i);
-    Image im={shadow,MAP_N,MAP_N,1,PIXELFORMAT_UNCOMPRESSED_GRAYSCALE};
-    Texture shadowmap=LoadTextureFromImage(im);
-    GenTextureMipmaps(&shadowmap);SetTextureFilter(shadowmap,TEXTURE_FILTER_TRILINEAR);
-    free(shadow);shadow=NULL;
-    material=LoadMaterialDefault();
-    material.shader=LoadShaderFromMemory(garden_vs,garden_fs);
-    material.maps[MATERIAL_MAP_ALBEDO].texture=shadowmap;
+static int setup_lighting(void) {
+    Shader shader=LoadShaderFromMemory(garden_vs,garden_fs);
+    // A failed link can return raylib's default program with a freshly
+    // allocated location table. The program belongs to raylib, the table to us.
+    if(!IsShaderValid(shader)||shader.id==rlGetShaderIdDefault()) {
+        if(shader.locs&&shader.locs!=rlGetShaderLocsDefault()) MemFree(shader.locs);
+        return 0;
+    }
+    material.shader=shader;
     uStage=GetShaderLocation(material.shader,"stage");
     uEye=GetShaderLocation(material.shader,"eye");
     uFront=GetShaderLocation(material.shader,"front");
@@ -637,9 +634,39 @@ void garden_init(void) {
     uQuality=GetShaderLocation(material.shader,"quality");
     uMore=GetShaderLocation(material.shader,"more");
     uTrace=GetShaderLocation(material.shader,"traceSun");
-    SetShaderValueV(material.shader,GetShaderLocation(material.shader,"canopy[0]"),
-                    canopy,SHADER_UNIFORM_VEC4,canopyCount);
     uTime=GetShaderLocation(material.shader,"seconds");
+    int trees=GetShaderLocation(shader,"canopy[0]");
+    if(uStage<0||uEye<0||uFront<0||uRight<0||uUp<0||uQuality<0||uMore<0||
+       uTrace<0||uTime<0||trees<0||shader.locs[SHADER_LOC_MATRIX_MVP]<0) {
+        UnloadShader(shader);
+        material.shader=(Shader){rlGetShaderIdDefault(),rlGetShaderLocsDefault()};
+        return 0;
+    }
+    SetShaderValueV(shader,trees,canopy,SHADER_UNIFORM_VEC4,canopyCount);
+    return 1;
+}
+
+void garden_init(void) {
+    if(initialized) return;
+    random_state=3377132u;
+    canopyCount=0;
+    make_garden();
+    material=LoadMaterialDefault();
+    simpleMaterial=!setup_lighting();
+    if(!simpleMaterial) shadow=(unsigned char*)calloc(MAP_N*MAP_N,1);
+    for(int i=0;i<GROUPS;i++)upload(i);
+    noShadowMap=1;
+    if(shadow) {
+        Image im={shadow,MAP_N,MAP_N,1,PIXELFORMAT_UNCOMPRESSED_GRAYSCALE};
+        Texture shadowmap=LoadTextureFromImage(im);
+        if(IsTextureValid(shadowmap)) {
+            GenTextureMipmaps(&shadowmap);
+            SetTextureFilter(shadowmap,TEXTURE_FILTER_TRILINEAR);
+            material.maps[MATERIAL_MAP_ALBEDO].texture=shadowmap;
+            noShadowMap=0;
+        }
+        free(shadow);shadow=NULL;
+    }
     initialized=1;
 }
 static void draw_part(int i) {
@@ -659,6 +686,24 @@ void garden_draw(float time,float aspect,float fov,int textures,int shadows,int 
     camera.target=V(.065f+.116f*sinf(t*.121f),1.54f+.046f*sinf(t*.171f),0.f);
     camera.up=V(0,1,0);
     camera.fovy=fov;camera.projection=CAMERA_PERSPECTIVE;
+    if(simpleMaterial) {
+        // Keep the camera, vertex-painted meshes, and the horizon if the
+        // driver's compiler rejects the procedural sky and lighting shader.
+        int offscreen=rlGetActiveFramebuffer()!=0;
+        int w=offscreen?rlGetFramebufferWidth():GetScreenWidth();
+        int h=offscreen?rlGetFramebufferHeight():GetScreenHeight();
+        int horizon=(int)(h*(.5f-.049f/tanf(.5f*fov*DEG2RAD)));
+        Color dusk={255,155,123,255};
+        DrawRectangleGradientV(0,0,w,horizon,(Color){65,53,125,255},dusk);
+        DrawRectangleGradientV(0,horizon,w,h-horizon,dusk,(Color){38,41,82,255});
+        BeginMode3D(camera);
+        rlDisableBackfaceCulling();
+        draw_geometry(distance,foliage);
+        rlEnableBackfaceCulling();
+        EndMode3D();
+        return;
+    }
+    if(noShadowMap) shadows=-1;
     P front=Vector3Normalize(sub(camera.target,camera.position));
     P right=Vector3Normalize(Vector3CrossProduct(front,camera.up));
     P up=Vector3CrossProduct(right,front);
@@ -697,4 +742,5 @@ void garden_free(void){
     for(int i=0;i<GROUPS;i++)if(parts[i].mesh.vertexCount)UnloadMesh(parts[i].mesh);
     UnloadMaterial(material);
     memset(parts,0,sizeof(parts)); memset(&material,0,sizeof(material)); initialized=0;
+    simpleMaterial=noShadowMap=0;
 }
