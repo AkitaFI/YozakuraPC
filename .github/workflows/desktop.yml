@@ -34,7 +34,7 @@ jobs:
           path: target/YozakuraPC-Linux-*.tar.gz
           if-no-files-found: error
   macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

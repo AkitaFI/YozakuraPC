@@ -181,10 +181,21 @@ fn arrow(x: f32, y: f32, left: bool, over: bool) {
 impl App {
     fn new(test: bool) -> Self {
         let all = catalogue();
+        let renderer = gpu();
+        let name = renderer.to_ascii_lowercase();
+        let software = [
+            "llvmpipe",
+            "softpipe",
+            "swrast",
+            "software renderer",
+            "swiftshader",
+        ]
+        .iter()
+        .any(|s| name.contains(s));
         let mut cfg = if test {
             Config::defaults(&all)
         } else {
-            Config::read(&all)
+            Config::read(&all, software)
         };
         let mut notice = String::new();
         unsafe {
@@ -252,7 +263,11 @@ impl App {
             focus: true,
             frames: vec![],
             lastframe: 0.,
-            gpu: gpu(),
+            gpu: if software {
+                format!("Рендеринг на процессоре · {renderer}")
+            } else {
+                renderer
+            },
             driver: driver(),
             hud: true,
             bench: false,
@@ -1621,6 +1636,14 @@ fn has_resume() -> bool {
         == Some("garden-v1")
 }
 fn verify(app: &mut App) {
+    if !dir().join("settings.json").exists() {
+        let first = Config::read(&app.all, true);
+        assert_eq!(
+            (first.v("preset"), first.v("scale"), first.v("rt")),
+            (0, 50, 0)
+        );
+        assert_eq!(first.display[..2], [1280, 720]);
+    }
     unsafe { SetWindowSize(960, 540) }
     let mut a = app.input();
     a.x = -550.;
@@ -1705,7 +1728,7 @@ fn verify(app: &mut App) {
     assert_eq!(app.v("0_next"), 257);
     app.update(&click(1258., 748.));
     assert_eq!(app.saved.v("0_accept"), 69);
-    assert!(Config::read(&app.all) == app.saved);
+    assert!(Config::read(&app.all, true) == app.saved);
     app.update(&click(140., 190.));
     app.update(&click(1310., 193.));
     app.update(&click(1258., 745.));

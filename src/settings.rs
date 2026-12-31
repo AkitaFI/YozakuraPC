@@ -352,7 +352,7 @@ impl Config {
             ds_apply(0, self.v("res"));
         }
     }
-    pub fn read(p: &[Vec<Row>]) -> Self {
+    pub fn read(p: &[Vec<Row>], software: bool) -> Self {
         let mut c = Self::defaults(p);
         if let Some(s) = fs::read(dir().join("settings.json"))
             .ok()
@@ -368,6 +368,18 @@ impl Config {
             if !c.select_display(c.v("monitor"), s.display) {
                 c.set("monitor", unsafe { ds_monitor_current() });
                 c.set("res", unsafe { ds_desktop() });
+                c.remember();
+            }
+        } else if software {
+            // Only seed new profiles. Never override a saved choice on GPU changes.
+            c.set("preset", 0);
+            c.apply_preset(0);
+            c.set("scale", 50);
+            c.set("cap", 1);
+            if let Some(i) = (0..unsafe { ds_count() })
+                .find(|&i| unsafe { ds_width(i) == 1280 && ds_height(i) == 720 })
+            {
+                c.set("res", i);
                 c.remember();
             }
         }
@@ -406,17 +418,20 @@ impl Config {
             self.remember()
         }
         if r.k == "preset" && v < 4 {
-            for k in ["tex", "shader", "distance", "foliage", "effects", "bloom"] {
-                self.set(k, v)
-            }
-            for k in ["shadow", "reflect"] {
-                self.set(k, if v == 0 { 0 } else { v + 1 })
-            }
-            self.set("aa", [0, 1, 1, 2][v as usize]);
-            self.set("vign", if v > 0 { 1 } else { 0 });
-            self.set("grain", 0);
-            self.set("rt", if v == 3 { 1 } else { 0 });
+            self.apply_preset(v);
         }
+    }
+    fn apply_preset(&mut self, v: i32) {
+        for k in ["tex", "shader", "distance", "foliage", "effects", "bloom"] {
+            self.set(k, v)
+        }
+        for k in ["shadow", "reflect"] {
+            self.set(k, if v == 0 { 0 } else { v + 1 })
+        }
+        self.set("aa", [0, 1, 1, 2][v as usize]);
+        self.set("vign", if v > 0 { 1 } else { 0 });
+        self.set("grain", 0);
+        self.set("rt", if v == 3 { 1 } else { 0 });
     }
     pub fn rebind(&mut self, k: &str, val: i32) -> bool {
         let p = k.starts_with('1') as i32;
