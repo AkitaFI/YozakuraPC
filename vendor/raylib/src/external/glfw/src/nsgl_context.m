@@ -204,6 +204,7 @@ GLFWbool _glfwCreateContextNSGL(_GLFWwindow* window,
     NSOpenGLPixelFormatAttribute attribs[40];
     int index = 0;
 
+    // YozakuraPC: keep acceleration first to allow one software retry below.
     ADD_ATTRIB(NSOpenGLPFAAccelerated);
     ADD_ATTRIB(NSOpenGLPFAClosestPolicy);
 
@@ -311,6 +312,11 @@ GLFWbool _glfwCreateContextNSGL(_GLFWwindow* window,
 
     window->context.nsgl.pixelFormat =
         [[NSOpenGLPixelFormat alloc] initWithAttributes:attribs];
+    // YozakuraPC: a virtual Mac may expose only Apple's software renderer.
+    // Skip just PFAAccelerated; retain the requested profile and all buffers.
+    if (window->context.nsgl.pixelFormat == nil)
+        window->context.nsgl.pixelFormat =
+            [[NSOpenGLPixelFormat alloc] initWithAttributes:attribs + 1];
     if (window->context.nsgl.pixelFormat == nil)
     {
         _glfwInputError(GLFW_FORMAT_UNAVAILABLE,
