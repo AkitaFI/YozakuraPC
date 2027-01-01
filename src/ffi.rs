@@ -29,6 +29,7 @@ extern "C" {
     pub fn GetScreenHeight() -> i32;
     pub fn SetTargetFPS(f: i32);
     pub fn GetFPS() -> i32;
+    pub fn GetFrameTime() -> f32;
     pub fn GetTime() -> f64;
     pub fn GetMouseWheelMove() -> f32;
     pub fn asset(i: i32, p: *const u8, n: i32);
@@ -86,8 +87,23 @@ extern "C" {
     #[cfg(test)]
     fn mix_render(out: *mut i16, frames: u32);
     pub fn garden_rt(mode: i32);
-    pub fn garden_init();
-    pub fn garden_free();
+    pub fn night_hud_load(index: i32, data: *const u8, len: i32);
+    pub fn night_hud_free();
+    pub fn night_hud_bind(index: i32, label: *const c_char, code: i32, pad: i32);
+    pub fn night_hud_pose(x: f32, z: f32, yaw: f32);
+    pub fn night_hud_draw(
+        t: f32,
+        progress: f32,
+        fps: i32,
+        ms: f32,
+        talk: i32,
+        focus: i32,
+        objective: *const c_char,
+    );
+    pub fn IsKeyDown(key: i32) -> bool;
+    pub fn IsMouseButtonDown(key: i32) -> bool;
+    pub fn IsGamepadButtonDown(pad: i32, key: i32) -> bool;
+    pub fn patrol_mouse(x: *mut f32, y: *mut f32);
     pub fn world_render(t: f32, w: i32, h: i32, p: *const i32) -> i32;
     pub fn world_present();
     pub fn world_free();
@@ -132,6 +148,7 @@ pub fn limits() -> String {
         (2, "без свечения"),
         (4, "без постобработки"),
         (8, "упрощённый свет"),
+        (16, "не удалось отрисовать сад"),
     ]
     .into_iter()
     .filter_map(|(bit, s)| (flags & bit != 0).then_some(s))
@@ -200,6 +217,18 @@ fn isolated_audio_channels() {
         (63, Bus::Fx),
         (7, Bus::MenuVoice),
         (58, Bus::SceneVoice),
+        (64, Bus::SceneVoice),
+        (65, Bus::SceneVoice),
+        (66, Bus::Fx),
+        (67, Bus::Fx),
+        (68, Bus::Fx),
+        (69, Bus::Interaction),
+        (70, Bus::Interaction),
+        (71, Bus::SceneVoice),
+        (78, Bus::SceneVoice),
+        (79, Bus::Fx),
+        (80, Bus::Fx),
+        (81, Bus::Fx),
         (0, Bus::Music),
         (62, Bus::Ambience),
     ] {
@@ -209,6 +238,7 @@ fn isolated_audio_channels() {
         if slot == BREEZE {
             muted[Bus::Music as usize] = 0.;
         }
+        unsafe { mix_stop_voice() }; // Story lines can last over six seconds.
         render(5 * 44100); // drain previous one-shots
         set(1., muted);
         play(slot);

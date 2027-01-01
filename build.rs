@@ -38,7 +38,7 @@ fn main() {
     } else {
         ray.file(vendor.join("rglfw.c"));
     }
-    for unit in ["render", "display", "mixer", "garden", "post"] {
+    for unit in ["render", "display", "mixer", "post", "night_hud", "roam"] {
         game.file(format!("c/{unit}.c"));
     }
     game.compile("yozakura");
@@ -159,6 +159,24 @@ fn main() {
     }
     for (i, name) in ["ring", "garden", "bridge", "wind"].iter().enumerate() {
         embed("SceneVoice", 58 + i, format!("voice/preview/{name}.wav"));
+    }
+    embed("SceneVoice", 64, "voice/patrol/mutsumi.wav".into());
+    embed("SceneVoice", 65, "voice/patrol/taiyo.wav".into());
+    for (i, name) in ["step_stone", "step_wood", "step_grass", "seal", "door"]
+        .iter()
+        .enumerate()
+    {
+        embed(
+            if i < 3 { "Fx" } else { "Interaction" },
+            66 + i,
+            format!("roam/{name}.wav"),
+        );
+    }
+    for (i, number) in [1, 2, 3, 4, 6, 7, 8, 9].iter().enumerate() {
+        embed("SceneVoice", 71 + i, format!("roam/voice/{number}.wav"));
+    }
+    for (i, name) in ["swipe", "impact", "pulse"].iter().enumerate() {
+        embed("Fx", 79 + i, format!("roam/beta/{name}.wav"));
     }
     embed("Ambience", 62, "sound/breeze.wav".into());
     embed("Fx", 63, "sound/chime.wav".into());

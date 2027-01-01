@@ -31,6 +31,7 @@ static int uTrace, traceSun;
 // The canopy radii and centers come from the mesh generator (no second RNG).
 static Vector4 canopy[6*11];
 static int canopyCount;
+int garden_trace(void) { return traceSun; }
 void garden_rt(int enabled) { traceSun=enabled!=0; }
 static float randg(void) {
     random_state = random_state*1664525u + 1013904223u;

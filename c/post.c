@@ -5,14 +5,12 @@
 #include <math.h>
 #include <string.h>
 
-extern void garden_draw(float time, float aspect, float fov, int textures, int shadows,
-                        int reflections, int shaders, int distance, int foliage,
-                        int effects, int motion);
-extern int garden_limited(void);
+extern int roam_draw(float time, float aspect, const int *p);
+
 extern int ds_max_texture(void);
 
 // Flags exported by world_limits(). Requested settings are never overwritten.
-enum { REDUCED_SIZE = 1, NO_BLOOM = 2, NO_POST = 4, SIMPLE_LIGHTING = 8 };
+enum { REDUCED_SIZE = 1, NO_BLOOM = 2, NO_POST = 4, SIMPLE_LIGHTING = 8, FALLBACK_GARDEN = 16 };
 
 /* Bright pass and a separable nine-tap Gaussian, at one quarter resolution.
    The paired taps use bilinear filtering; no read/write feedback on the FBO. */
@@ -274,9 +272,8 @@ static void prepare_targets(int width, int height, int bloom) {
 }
 
 static void draw_scene(float time, float aspect, const int *p) {
-    garden_draw(time, aspect, (float)p[0], p[1], p[2], p[3], p[4],
-                bounded(p[5], 0, 3), bounded(p[6], 0, 3), bounded(p[7], -1, 3), p[8]);
-    if (garden_limited()) post.limits |= SIMPLE_LIGHTING;
+    if (roam_draw(time, aspect, p)) return;
+    post.limits |= FALLBACK_GARDEN;
 }
 
 int world_render(float time, int width, int height, const int *p) {
@@ -285,6 +282,7 @@ int world_render(float time, int width, int height, const int *p) {
     prepare();
     int bloom = bounded(p[10], 0, 3);
     prepare_targets(width, height, bloom != 0);
+    post.limits &= ~(FALLBACK_GARDEN | SIMPLE_LIGHTING);
     if (!post.scene.id) {
         post.direct_time = time;
         memcpy(post.direct_params, p, sizeof(post.direct_params));

@@ -1,8 +1,11 @@
+mod inspection;
+mod review;
 use crate::{
     captions::{self, CUT, DURATION, PREVIEW},
     ffi::*,
     settings::*,
 };
+use inspection::Inspection;
 use std::{ffi::CString, fs};
 const WHITE: u32 = 0xfffaffff;
 const SUB: u32 = 0xc6c4deff;
@@ -54,6 +57,7 @@ enum Page {
 use Page::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Dialog {
+    NewGame,
     Quit,
     Reset,
     Discard,
@@ -120,11 +124,20 @@ struct App {
     prev: f32,
     focus: bool,
     frames: Vec<f32>,
-    lastframe: f32,
+    bench_start: f64,
+    lastframe: f64,
+    score: [f32; 3],
     gpu: String,
     driver: String,
     hud: bool,
     bench: bool,
+    patrol_bench: bool,
+    bench_cfg: Config,
+    walk: crate::roam::Walk,
+    inspection: Option<Inspection>,
+    restart: bool,
+    talk: i32,
+    available: bool,
 }
 fn alpha(c: u32, v: f32) -> u32 {
     (c & 0xffffff00) | ((c & 255) as f32 * v.clamp(0., 1.)) as u32
@@ -272,7 +285,9 @@ impl App {
             prev: now(),
             focus: true,
             frames: vec![],
+            bench_start: 0.,
             lastframe: 0.,
+            score: [0.; 3],
             gpu: if software {
                 format!("Рендеринг на процессоре · {renderer}")
             } else {
@@ -281,6 +296,13 @@ impl App {
             driver: driver(),
             hud: true,
             bench: false,
+            patrol_bench: false,
+            bench_cfg: Config::default(),
+            walk: Default::default(),
+            inspection: None,
+            restart: false,
+            talk: 0,
+            available: true,
         };
         if app.v("intro") == 0 {
             app.go(Home)
@@ -291,9 +313,24 @@ impl App {
         self.cfg.v(k)
     }
     fn go(&mut self, p: Page) {
+        self.inspection = None;
         if self.page == Preview {
             unsafe { mix_stop_effect(CHIME) }
         }
+        if p == Garden {
+            self.bench = false;
+            self.patrol_bench = true;
+            self.available = true;
+            self.walk
+                .cursor(self.focus && !self.silent && !self.walk.modal());
+        } else {
+            self.walk.cursor(false);
+            crate::roam::disable();
+        }
+        if matches!(p, Bench | Garden) {
+            crate::patrol::hud_bindings(&self.cfg, self.pad);
+        }
+        self.talk = 0;
         self.page = p;
         self.enter = now();
         self.fade = if self.v("motion") == 1 { 0.24 } else { 0. };
@@ -362,7 +399,8 @@ impl App {
                     self.until = 0.;
                     self.go(Preview);
                 }
-                "bench" => self.launch(true),
+                "bench" => self.launch(true, false),
+                "patrol" => self.launch(true, true),
                 _ => (),
             }
             return;
@@ -396,7 +434,7 @@ impl App {
         }
     }
     fn update_mix(&self) {
-        let ambient = matches!(self.page, Garden | Preview)
+        let ambient = matches!(self.page, Garden | Bench | Preview)
             || self.page == Prefs && self.tab == 3 && self.all[self.tab][self.row].k == "ambience";
         self.cfg.audio(self.focus, ambient);
     }
@@ -475,7 +513,16 @@ impl App {
             self.commit()
         }
     }
-    fn launch(&mut self, b: bool) {
+    fn launch(&mut self, b: bool, patrol_bench: bool) {
+        self.patrol_bench = patrol_bench;
+        if b {
+            self.bench_cfg = self.cfg.clone();
+            if self.v("bench_quality") == 0 {
+                self.bench_cfg.apply_preset(3);
+                self.bench_cfg.set("preset", 3);
+                self.bench_cfg.set("scale", self.v("scale").max(100));
+            }
+        }
         self.bench = b;
         self.ready = false;
         self.go(Loading);
@@ -485,8 +532,27 @@ impl App {
             self.say(15, false)
         }
     }
+    fn reset_timer(&mut self) {
+        self.enter = now();
+        self.bench_start = unsafe { GetTime() } + 0.65;
+        self.lastframe = self.bench_start - 0.65;
+        self.frames.clear();
+    }
     fn endbench(&mut self, p: Page) {
-        unsafe { ds_sync(self.saved.v("sync")) }
+        if p == Report {
+            let frames = &mut self.frames;
+            frames.sort_unstable_by(|x, y| y.total_cmp(x));
+            let n = frames.len().div_ceil(100);
+            let avg = frames.len() as f32 / frames.iter().sum::<f32>();
+            let low = n as f32 / frames[..n].iter().sum::<f32>();
+            self.score = [avg, low, 1000. / avg];
+        }
+        unsafe {
+            ds_sync(if self.silent { 0 } else { self.saved.v("sync") });
+            if !self.silent {
+                SetTargetFPS(FPS[self.saved.v("cap") as usize]);
+            }
+        }
         self.go(p)
     }
     fn input(&mut self) -> Input {
@@ -540,11 +606,15 @@ impl App {
                     };
             }
             self.axis = axis;
+            let previous_pad = self.pad;
             if a.moved || a.k > 0 {
                 self.pad = false
             }
-            if a.p > 0 || axis != 0 {
+            if a.p > 0 || axis != 0 || pad_axis(2).abs().max(pad_axis(3).abs()) > dead {
                 self.pad = true
+            }
+            if previous_pad != self.pad && matches!(self.page, Garden | Bench) {
+                crate::patrol::hud_bindings(&self.cfg, self.pad);
             }
             a
         }
@@ -585,6 +655,10 @@ impl App {
             if self.yes && !a.back && !timed {
                 match d {
                     Quit => self.quit = true,
+                    NewGame => {
+                        self.restart = true;
+                        self.launch(false, true);
+                    }
                     Confirm => self.commit(),
                     Discard => {
                         self.cfg = self.saved.clone();
@@ -624,6 +698,10 @@ impl App {
         }
     }
     fn home_input(&mut self, a: &Input) {
+        if self.loaded && (a.k == 78 || a.p == 8 || a.click && a.at(461., 734., 194., 50.)) {
+            self.open(NewGame);
+            return;
+        }
         if a.back {
             self.open(Quit);
             self.say(5, false);
@@ -669,7 +747,10 @@ impl App {
         if click || a.accept {
             play(2);
             match self.choice {
-                0 => self.launch(false),
+                0 => {
+                    self.restart = false;
+                    self.launch(false, true)
+                }
                 1 => self.prefs(0, Home),
                 2 => {
                     self.prefs(4, Home);
@@ -790,15 +871,158 @@ impl App {
             self.change(&r, d);
         }
     }
+    fn save_walk(&mut self) {
+        if self.walk.save() && (self.loaded || write("resume.json", &"garden-v1").is_ok()) {
+            self.loaded = true;
+        } else {
+            self.note("Не удалось сохранить прогулку");
+        }
+    }
+    fn garden_input(&mut self, a: &Input, dt: f32) {
+        if !self.focus && !self.silent {
+            self.walk.cursor(false);
+            return;
+        }
+        let flags = self.walk.story.flags;
+        let progress = self.walk.patrol.progress;
+        let pressed = |i: usize| {
+            let name = BIND[i].0;
+            (a.k != 0 && a.k == self.v(&format!("0_{name}")))
+                || (a.p != 0 && a.p == self.v(&format!("1_{name}")))
+        };
+        let action = pressed(17) || pressed(20);
+        let inspect = pressed(26);
+        let switch = pressed(25);
+        let bound = (10..BIND.len()).any(pressed);
+        if self.inspection.is_some() {
+            self.inspection_input(a, dt, inspect, switch);
+            return;
+        }
+        let map = a.k == 77 || a.p == 13;
+        if self.walk.map {
+            if map || a.back {
+                self.walk.map = false;
+                play(3);
+            } else if self.walk.map_input(
+                a.x,
+                a.y,
+                a.moved,
+                a.click,
+                2 * a.d + a.h,
+                a.accept || a.k == 257,
+            ) {
+                self.save_walk();
+            }
+        } else if self.walk.story.dialog().is_some() {
+            if a.back {
+                self.walk.story.close();
+                play(3);
+            } else if let Some(choice) =
+                crate::roam_hud::answer_at(a.x, a.y).filter(|_| a.moved || a.click)
+            {
+                if self.walk.story.dialog().unwrap().3 != choice {
+                    self.walk.story.choose();
+                    play(1);
+                }
+                if a.click {
+                    self.walk.story.interact(0);
+                }
+            } else if a.d != 0 || a.h != 0 || a.wheel != 0 {
+                self.walk.story.choose();
+                play(1);
+            } else if action || a.accept || a.k == 257 {
+                self.walk.story.interact(0);
+            }
+        } else if inspect {
+            if self.walk.in_combat() || !self.walk.grounded() {
+                self.note("Осмотр доступен на земле вне боя");
+            } else {
+                self.walk.cursor(false);
+                self.inspection = Some(Inspection::default());
+                play(2);
+                return;
+            }
+        } else if switch {
+            self.walk.switch_hero();
+        } else if a.back && !bound && a.k != 501 {
+            self.save_walk();
+            self.go(Home);
+            play(3);
+            return;
+        } else if map {
+            self.walk.map = true;
+            play(2);
+        } else if action {
+            if !self.walk.special() {
+                if let Some(i) = self.walk.nearest() {
+                    self.walk.interact(i);
+                }
+            }
+        } else if a.k == 257 || a.p == 15 {
+            self.save_walk();
+            self.prefs(1, Garden);
+            play(2);
+            return;
+        } else if a.k == 84 {
+            self.walk.sunset = !self.walk.sunset;
+            self.note(if self.walk.sunset {
+                "Сумерки"
+            } else {
+                "Лунная ночь"
+            });
+        } else if a.k == 72 {
+            self.hud = !self.hud;
+        } else {
+            self.walk.cursor(!self.silent);
+            if a.wheel != 0 {
+                self.walk.zoom(a.wheel);
+            }
+            self.walk.update(&self.cfg, dt, a.k, a.p);
+        }
+        let next = self.walk.patrol.progress;
+        if (
+            progress.defeated,
+            progress.roof,
+            progress.intel,
+            progress.met,
+            progress.hero,
+            progress.waypoints,
+        ) != (
+            next.defeated,
+            next.roof,
+            next.intel,
+            next.met,
+            next.hero,
+            next.waypoints,
+        ) {
+            self.save_walk();
+        }
+        if flags != self.walk.story.flags {
+            let added = flags ^ self.walk.story.flags;
+            if added & 7 != 0 {
+                self.note(&format!(
+                    "Печать получена  ·  {} из 3",
+                    (self.walk.story.flags & 7).count_ones()
+                ));
+            }
+            if added == 8 {
+                self.note("Двери особняка открыты");
+            }
+            self.save_walk();
+        }
+        self.walk.cursor(!self.silent && !self.walk.modal());
+    }
     fn update(&mut self, a: &Input) {
         let t = now();
         let dt = (t - self.prev).clamp(0., 0.1);
         self.prev = t;
         self.fade = (self.fade - dt).max(0.);
         let focus = unsafe { IsWindowFocused() };
-        if self.page == Bench && self.focus && !focus && !self.silent {
+        if self.page == Bench && !focus && !self.silent {
             self.endbench(Prefs);
-            self.note("Замер прерван: окно не в фокусе")
+            self.note("Замер прерван: окно не в фокусе");
+            self.focus = false;
+            return;
         }
         self.focus = focus;
         if !self.silent {
@@ -900,45 +1124,48 @@ impl App {
                 }
                 let age = t - self.enter;
                 if age > 0.22 && !self.ready {
-                    unsafe { garden_init() };
+                    self.available = crate::roam::load();
+                    if !self.available {
+                        if self.bench {
+                            self.endbench(Prefs);
+                        } else {
+                            self.go(Home);
+                        }
+                        self.note("Не удалось загрузить сад. Проверьте поддержку OpenGL 3.3.");
+                        return;
+                    }
+                    if !self.bench {
+                        self.walk = crate::roam::Walk::new_game();
+                        if self.loaded && !self.restart {
+                            self.walk.resume();
+                        }
+                    }
                     self.ready = true
                 }
                 if self.ready && age > if self.v("motion") == 1 { 2.35 } else { 0.42 } {
                     if self.bench {
                         self.go(Bench);
-                        self.lastframe = now();
+                        self.reset_timer();
                         unsafe { ds_sync(0) }
                     } else {
                         self.hud = true;
                         self.go(Garden);
-                        self.loaded = write("resume.json", &"garden-v1").is_ok();
-                        if !self.loaded {
-                            self.note("Не удалось сохранить точку входа")
-                        }
+                        self.save_walk();
                     }
                 }
             }
-            Garden => {
-                if a.back || self.hud && a.click && a.at(65., 714., 208., 65.) {
-                    self.go(Home);
-                    play(3)
-                } else if a.accept || self.hud && a.click && a.at(1104., 714., 269., 65.) {
-                    self.prefs(1, Garden);
-                    play(2)
-                } else if a.k == 72 || a.p == 13 || a.click {
-                    self.hud = !self.hud
-                }
-            }
+            Garden => self.garden_input(a, dt),
             Bench => {
                 if a.back {
                     self.endbench(Prefs);
                     return;
                 }
-                if t - self.enter > 0.65 {
-                    self.frames.push((t - self.lastframe).max(0.00001))
+                let tick = unsafe { GetTime() };
+                if self.lastframe >= self.bench_start && tick > self.lastframe {
+                    self.frames.push((tick - self.lastframe) as f32)
                 }
-                self.lastframe = t;
-                if t - self.enter >= 12.65 && !self.frames.is_empty() {
+                self.lastframe = tick;
+                if tick - self.bench_start >= 12. && !self.frames.is_empty() {
                     self.endbench(Report);
                     play(4)
                 }
@@ -947,7 +1174,7 @@ impl App {
                 if a.back || a.click && a.at(455., 505., 250., 54.) {
                     self.go(Prefs)
                 } else if a.accept || a.click && a.at(730., 505., 255., 54.) {
-                    self.launch(true)
+                    self.launch(true, self.patrol_bench)
                 }
             }
         }
@@ -1024,7 +1251,10 @@ impl App {
         gradient(287., 639., 134., 2., 0xffb3d100, PINK, false);
         gradient(1019., 639., 134., 2., PINK, 0xffb3d100, false);
         spaced(
-            "MISSION: YOZAKURA FAMILY    /    PC",
+            concat!(
+                "MISSION: YOZAKURA FAMILY    /    PC    /    v",
+                env!("CARGO_PKG_VERSION")
+            ),
             720.,
             761.,
             12.,
@@ -1125,13 +1355,17 @@ impl App {
         rect(88., 720., 1268., 1., 0xede1fd5d);
         hint(89., 759., &self.saved.key(0, self.pad), "Выбрать");
         hint(310., 759., &self.saved.key(1, self.pad), "Выход");
+        if self.loaded {
+            hint(471., 759., if self.pad { "X" } else { "N" }, "Новая игра");
+            self.hand |= a.at(461., 734., 194., 50.);
+        }
         spaced(
-            concat!("PC     /     ", env!("CARGO_PKG_VERSION")),
+            concat!("ВЕРСИЯ    ", env!("CARGO_PKG_VERSION")),
             1352.,
             759.,
-            13.,
-            200.,
-            SUB,
+            16.,
+            240.,
+            WHITE,
             5,
             1.8,
         );
@@ -1270,7 +1504,7 @@ impl App {
         let r = &self.all[self.tab][self.row];
         icon(15, 437., 663., 20., PINK);
         let mut help = r.help.to_string();
-        if self.tab == 2 && self.row == 1 {
+        if r.k == "scale" {
             let (w, h) = self.cfg.render_size();
             help = format!("Кадр: {w} × {h}.   {help}")
         }
@@ -1570,7 +1804,21 @@ impl App {
         };
         self.petals();
         spaced("ОСОБНЯК ЁДЗАКУРА", 89., 568., 17., 668., PINK, 1, 3.);
-        txt("Вечерний сад", 86., 622., 47., 880., WHITE, 1);
+        txt(
+            if !self.bench {
+                "Сад Ёдзакура"
+            } else if self.patrol_bench {
+                "Ночной патруль"
+            } else {
+                "Вечерний сад"
+            },
+            86.,
+            622.,
+            47.,
+            880.,
+            WHITE,
+            1,
+        );
         txt(
             if !self.ready {
                 "Подготовка сцены"
@@ -1603,30 +1851,63 @@ impl App {
     }
     fn world(&mut self, a: &Input) {
         if self.page == Garden {
-            if !self.hud {
+            if let Some(view) = &self.inspection {
+                self.hand = view.draw(self, a);
                 return;
             }
-            gradient(-1600., 521., 4640., 291., 0x0c0b2400, 0x0c0b24ea, true);
-            rect(-1600., 812., 4640., 1800., 0x0c0b24ea);
-            spaced("ОСОБНЯК ЁДЗАКУРА", 75., 608., 15., 450., LIGHT, 9, 2.5);
-            txt("Вечерний сад", 73., 656., 39., 750., WHITE, 9);
-            let h = a.at(65., 714., 208., 65.);
-            let b = a.at(1104., 714., 269., 65.);
-            self.hand |= h || b;
-            btn(68., 718., 205., 51., "Главное меню", h, false);
-            hint(
-                315.,
-                744.,
-                if self.pad { "View" } else { "H" },
-                "Скрыть интерфейс",
-            );
-            btn(1110., 718., 258., 51., "Настройки графики", b, true);
+            self.hand = (self.walk.story.dialog().is_some()
+                && crate::roam_hud::answer_at(a.x, a.y).is_some())
+                || (self.walk.map && crate::roam_hud::waypoint_at(a.x, a.y).is_some());
+            if self.hud || self.walk.modal() {
+                self.walk.draw(&self.cfg, self.pad);
+            }
+        } else if self.patrol_bench && self.available && self.page == Bench {
+            let age = now() - self.enter;
+            unsafe {
+                night_hud_draw(
+                    if self.v("motion") == 1 { age } else { 0. },
+                    ((age - 0.65) / 12.).clamp(0., 1.),
+                    GetFPS(),
+                    GetFrameTime() * 1000.,
+                    if self.talk > 0 { 2 } else { 0 },
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if self.talk != 0 && self.v("subdialog") == 1 {
+                let (name, line) = if self.talk == 1 {
+                    ("Муцуми", "Видишь огоньки у воды?")
+                } else {
+                    ("Тайё", "А… Так это ты.")
+                };
+                self.subtitle(line, Some(name), 720., 683., 540., true);
+            }
         } else if self.page == Bench {
             let t = (now() - self.enter - 0.65).clamp(0., 12.);
             blockr(63., 55., 393., 111., 10., 0x100e24dc);
-            txt("Тест производительности", 86., 84., 18., 327., WHITE, 1);
             txt(
-                &format!("{} FPS    /    {:.1} с", unsafe { GetFPS() }, 12. - t),
+                if t < 6. {
+                    "Тест мира  /  Вечерний сад"
+                } else {
+                    "Тест мира  /  Лунная аллея"
+                },
+                86.,
+                84.,
+                18.,
+                327.,
+                WHITE,
+                1,
+            );
+            if !self.available {
+                txt("Резервная сцена", 720., 40., 18., 450., PINK, 11);
+            }
+            txt(
+                &format!(
+                    "{} FPS   /   {:.1} мс   /   {:.1} с",
+                    unsafe { GetFPS() },
+                    unsafe { GetFrameTime() } * 1000.,
+                    12. - t
+                ),
                 86.,
                 120.,
                 18.,
@@ -1639,12 +1920,20 @@ impl App {
         } else {
             backdrop_dim(0x0b081bb3);
             blockr(340., 188., 760., 417., 14., 0x171429f9);
-            txt("Результаты теста", 720., 246., 32., 627., WHITE, 3);
-            let mut f = self.frames.clone();
-            f.sort_by(|x, y| y.total_cmp(x));
-            let avg = f.len() as f32 / f.iter().sum::<f32>();
-            let n = f.len().div_ceil(100);
-            let low = n as f32 / f[..n].iter().sum::<f32>();
+            txt(
+                if self.patrol_bench {
+                    "Тест от третьего лица"
+                } else {
+                    "Тест мира"
+                },
+                720.,
+                246.,
+                32.,
+                627.,
+                WHITE,
+                3,
+            );
+            let [avg, low, ms] = self.score;
             let (w, h) = unsafe { (world_width(), world_height()) };
             txt(&limits(), 720., 463., 16., 680., PINK, 2);
             let s = format!(
@@ -1652,13 +1941,13 @@ impl App {
                 self.gpu,
                 w,
                 h,
-                PM[self.v("preset") as usize]
+                PM[self.bench_cfg.v("preset") as usize]
             );
             txt(&s, 720., 300., 17., 680., SUB, 2);
             for (i, (label, value)) in [
                 ("Среднее", format!("{avg:.1} FPS")),
-                ("1 % низких", format!("{low:.1} FPS")),
-                ("Время кадра", format!("{:.2} мс", 1000. / avg)),
+                ("1% low", format!("{low:.1} FPS")),
+                ("Время кадра", format!("{ms:.2} мс")),
             ]
             .iter()
             .enumerate()
@@ -1679,6 +1968,12 @@ impl App {
         blockr(393., 249., 654., 308., 14., 0x211b36ff);
         blockr(611., 249., 218., 3., 1.5, PINK);
         let (title, info, ok, no) = match d {
+            NewGame => (
+                "Начать новую прогулку?",
+                "Текущее задание и место в саду будут сброшены.".into(),
+                "Начать заново",
+                "Отмена",
+            ),
             Quit => (
                 "Выйти из игры?",
                 "Игра закроется, и вы вернётесь на рабочий стол.".into(),
@@ -1739,8 +2034,45 @@ impl App {
         self.hand = false;
         let show =
             matches!(self.page, Garden | Bench | Report) || self.page == Loading && self.ready;
-        if show && !self.cfg.draw_world(now()) {
-            self.endbench(Prefs);
+        let mut time = (now() - self.enter).max(0.);
+        if self.page == Loading {
+            time = 0.;
+        }
+        if self.bench {
+            time = if self.page == Report {
+                12.
+            } else {
+                (time - 0.65).clamp(0., 12.)
+            };
+        }
+        let profile = if self.bench {
+            &self.bench_cfg
+        } else {
+            &self.cfg
+        };
+        if show && !self.bench {
+            if let Some(view) = &self.inspection {
+                view.render(&self.walk);
+            } else {
+                self.walk.render();
+            }
+        } else if show {
+            let talk = crate::patrol::render(time, self.patrol_bench, profile.v("motion") != 0);
+            if self.talk != talk && self.available && matches!(self.page, Garden | Bench) {
+                match talk {
+                    1 => play(64),
+                    2 => play(65),
+                    _ => unsafe { mix_stop_voice() },
+                }
+            }
+            self.talk = talk;
+        }
+        if show && !profile.draw_world(time) {
+            if self.bench {
+                self.endbench(Prefs);
+            } else {
+                self.go(Home);
+            }
             self.note("Ошибка рендера. Уменьшите масштаб или разрешение.");
             self.ready = false
         }
@@ -1764,7 +2096,7 @@ impl App {
             Garden | Bench | Report => self.world(a),
         }
         unsafe { ui_shift(0.) }
-        if self.v("counter") == 1 && self.page != Bench && !(self.page == Garden && !self.hud) {
+        if self.v("counter") == 1 && !matches!(self.page, Bench | Garden) {
             let fps = unsafe { GetFPS() };
             let s = format!("{} FPS   /   {:.1} мс", fps, 1000. / fps.max(1) as f32);
             blockr(1220., 6., 210., 31., 5., 0x080416cf);
@@ -1778,6 +2110,7 @@ impl App {
             Prefs => (537., 747., 574.),
             Loading => (720., 481., 850.),
             Gallery => (720., 60., 645.),
+            Garden => (720., 105., 500.),
             _ => (837., 756., 671.),
         };
         let menu_caption = self.v("subs") == 1 && now() < self.capend && self.dialog.is_none();
@@ -1816,7 +2149,12 @@ pub fn run() {
         SetTraceLogLevel(4);
         // Hidden until the first frame, keep polling while minimised; Retina on Cocoa.
         SetConfigFlags(0x80 | 0x100 | if cfg!(target_os = "macos") { 0x2000 } else { 0 });
-        InitWindow(1280, 720, c"Mission: Yozakura Family".as_ptr());
+        let title = concat!(
+            "Mission: Yozakura Family  /  v",
+            env!("CARGO_PKG_VERSION"),
+            "\0"
+        );
+        InitWindow(1280, 720, title.as_ptr().cast());
         if !IsWindowReady() {
             eprintln!(
                 "Не удалось открыть окно. Проверьте графический сеанс и поддержку OpenGL 3.3."
@@ -1829,8 +2167,39 @@ pub fn run() {
         ui_init();
         let mut app = App::new(test);
         if test {
+            std::panic::set_hook(Box::new(|info| {
+                let _ = fs::write("verify-error.txt", info.to_string());
+            }));
             verify(&mut app)
         } else {
+            let pair = std::env::args().any(|a| a == "--pair");
+            let inspect = pair || std::env::args().any(|a| a == "--inspect");
+            let night = std::env::args().any(|a| a == "--night");
+            let approach = night || std::env::args().any(|a| a == "--sunset");
+            if approach || inspect || std::env::args().any(|a| a == "--bridge") {
+                if crate::roam::load() {
+                    app.walk = if approach {
+                        let mut walk = crate::roam::Walk::new_game();
+                        walk.sunset = !night;
+                        walk
+                    } else {
+                        crate::roam::Walk::at_bridge()
+                    };
+                    app.go(Garden);
+                    if inspect {
+                        app.walk.cursor(false);
+                        app.inspection = Some(if pair {
+                            Inspection::pair()
+                        } else {
+                            Inspection::default()
+                        });
+                    }
+                    app.ready = true;
+                } else {
+                    app.go(Home);
+                    app.note("Не удалось загрузить сад. Проверьте поддержку OpenGL 3.3.");
+                }
+            }
             let mut shown = false;
             while !WindowShouldClose() && !app.quit {
                 let a = app.input();
@@ -1848,9 +2217,14 @@ pub fn run() {
                 }
             }
         }
+        if app.page == Garden {
+            app.save_walk();
+        }
+        app.walk.cursor(false);
         mix_close();
         world_free();
-        garden_free();
+        crate::roam::roam_free();
+        night_hud_free();
         ui_free();
         CloseWindow();
     }
@@ -1930,7 +2304,7 @@ fn verify(app: &mut App) {
         ..Input::default()
     });
     assert_eq!(app.all[app.tab][app.row].k, "rt");
-    snap(app, "13-GraphicsRT");
+    snap(app, "13-GraphicsShadows");
     app.update(&Input {
         wheel: 6,
         ..Input::default()
@@ -2031,6 +2405,12 @@ fn verify(app: &mut App) {
     app.update(&click(270., 404.));
     app.update(&click(130., 309.));
     assert_eq!(app.tab, 2);
+    unsafe {
+        SetWindowSize(1280, 720);
+        let _ = app.input(); // Refresh the UI transform after the resize.
+    }
+    assert_eq!(app.v("bench_quality"), 1);
+    app.cfg.set("bench_quality", 0);
     snap(app, "07-Performance");
     app.update(&key());
     assert_eq!(app.page, Loading);
@@ -2040,6 +2420,12 @@ fn verify(app: &mut App) {
     app.enter = now() - 3.;
     app.update(&Input::default());
     assert_eq!(app.page, Bench);
+    assert!(app.available && !app.patrol_bench);
+    app.enter = now() - 1.5;
+    snap(app, "19-Sunset");
+    app.enter = now() - 9.;
+    snap(app, "20-Moon");
+    app.reset_timer();
     while app.page == Bench {
         app.update(&Input::default());
         app.draw(&a);
@@ -2047,20 +2433,86 @@ fn verify(app: &mut App) {
     }
     assert_eq!(app.page, Report);
     snap(app, "09-Benchmark");
-    let avg = app.frames.len() as f32 / app.frames.iter().sum::<f32>();
+    assert_eq!(unsafe { world_limits() }, 0);
+    assert_eq!(app.bench_cfg.v("preset"), 3);
+    let metrics = |app: &App| {
+        let [avg, low, ms] = app.score;
+        assert!(avg > 0. && low > 0. && low <= avg + 0.01 && ms > 0.);
+        format!("{} / {}. Actual: {}x{}. Limits: {:#x} {}. Rendered {} frames. Mean FPS: {avg:.1}. 1% low: {low:.1}. Mean frame: {ms:.3} ms.",
+            if app.patrol_bench {"Third person"} else {"World"},
+            PM[app.bench_cfg.v("preset") as usize], unsafe {world_width()}, unsafe {world_height()},
+            unsafe {world_limits()}, limits(), app.frames.len())
+    };
     let log = format!(
-        "GPU: {}. {}. Actual: {}x{}. Limits: {:#x} {}. Rendered {} frames. Mean FPS: {:.1}. {} display modes. Screen: {:?}.",
+        "GPU: {}. {}. {} display modes. Screen: {:?}.\n{}",
         app.gpu,
         app.driver,
-        unsafe { world_width() },
-        unsafe { world_height() },
-        unsafe { world_limits() },
-        limits(),
-        app.frames.len(),
-        avg,
         unsafe { ds_count() },
-        app.saved.display
+        app.saved.display,
+        metrics(app)
     );
+    app.update(&back());
+    assert_eq!(app.page, Prefs);
+    let original = app.cfg.clone();
+    app.update(&click(1100., 244.));
+    assert!(app.page == Loading && app.patrol_bench);
+    app.enter = now() - 3.;
+    app.update(&Input::default());
+    assert_eq!(app.page, Bench);
+    assert!(app.available && app.bench_cfg.v("rt") == 1);
+    app.enter = now() - 5.7;
+    snap(app, "23-ThirdPerson");
+    app.enter = now() - 6.45;
+    snap(app, "24-Conversation");
+    assert_eq!(app.talk, 1);
+    app.reset_timer();
+    while app.page == Bench {
+        app.update(&Input::default());
+        app.draw(&a);
+        unsafe { ui_end() }
+    }
+    assert_eq!(app.page, Report);
+    assert!(app.cfg == original);
+    assert_eq!(unsafe { world_limits() }, 0);
+    snap(app, "21-PatrolReport");
+    app.cfg.set("bench_quality", 1);
+    let mut log = format!("{log}\n{}\n", metrics(app));
+    if std::env::args().any(|a| a == "--review") {
+        fs::create_dir_all("review").unwrap();
+        let previous = app.bench_cfg.clone();
+        // Render 1080p internally while keeping the same presentation window.
+        app.bench_cfg.display = [1920, 1080, 60];
+        app.bench_cfg.set("scale", 100);
+        app.bench_cfg.set("preset", 2);
+        app.bench_cfg.apply_preset(2);
+        app.go(Bench);
+        app.reset_timer();
+        let mut samples = Vec::new();
+        while app.page == Bench {
+            let previous_count = app.frames.len();
+            let last = app.lastframe;
+            app.update(&Input::default());
+            if app.frames.len() != previous_count {
+                samples.push((app.lastframe - app.bench_start, app.lastframe - last));
+            }
+            app.draw(&a);
+            unsafe { ui_end() }
+        }
+        assert_eq!(app.page, Report);
+        assert_eq!(samples.len(), app.frames.len());
+        assert_eq!(
+            unsafe { (world_width(), world_height(), world_limits()) },
+            (1920, 1080, 0)
+        );
+        log.push_str(&format!("{}\n", metrics(app)));
+        snap(app, "review/J-1080p-High");
+        let mut csv = String::from("elapsed_s,frame_ms\n");
+        for (time, delta) in samples {
+            csv.push_str(&format!("{time:.6},{:.6}\n", delta * 1000.));
+        }
+        fs::write("review/J-Frames.csv", csv).unwrap();
+        app.bench_cfg = previous;
+    }
     app.update(&back());
     app.update(&back());
     assert_eq!(app.page, Home);
@@ -2070,19 +2522,575 @@ fn verify(app: &mut App) {
     app.update(&Input::default());
     assert_eq!(app.page, Garden);
     assert!(app.loaded && has_resume());
-    app.cfg.set("motion", 0);
+    let press = |k| Input {
+        k,
+        ..Input::default()
+    };
+    assert!(app.walk.patrol.progress.third && app.walk.patrol.progress.ambush());
+    app.enter = now() - 5.;
     snap(app, "10-Garden");
+    let intro = app.walk.pos;
+    app.update(&press(67));
+    assert!(app.inspection.is_some());
+    app.update(&click(165., 306.));
+    assert_eq!(
+        app.inspection.as_ref().unwrap().angle,
+        std::f32::consts::FRAC_PI_2
+    );
+    app.update(&press(258));
+    assert_eq!(app.walk.patrol.hp, 90.);
+    app.update(&click(165., 422.));
+    assert_eq!(app.inspection.as_ref().unwrap().zoom, 1.);
+    snap(app, "52-Inspect");
+    let mut restored = crate::roam::Walk::default();
+    restored.resume();
+    assert_eq!(restored.patrol.progress.hero, 1);
+    assert_eq!(restored.pos, intro);
+    app.update(&back());
+    assert!(app.inspection.is_none() && app.page == Garden);
+    app.update(&press(258));
+    assert_eq!(app.walk.patrol.hp, 100.);
+    let pad_back = Input {
+        back: true,
+        p: 6,
+        ..Default::default()
+    };
+    app.garden_input(&pad_back, 0.02);
+    assert!(app.walk.patrol.blocking && app.page == Garden);
+    app.update(&press(77));
+    app.update(&pad_back);
+    assert!(!app.walk.map && app.page == Garden);
+    app.update(&press(77));
+    app.update(&key());
+    assert!(!app.walk.map);
+    assert_eq!(app.walk.pos.z, 23.);
+    app.walk = crate::roam::Walk::new_game();
+    app.hud = false;
+    for (angle, zoom, name) in [
+        (0., -0.48, "48-Back"),
+        (0.25, -0.54, "49-Profile"),
+        (0.50, -1.5, "50-Front"),
+        (0.59, -0.85, "51-ThreeQuarter"),
+    ] {
+        app.walk.pos.yaw = std::f32::consts::TAU * angle;
+        app.walk.patrol.progress.zoom = zoom;
+        app.walk.update(&app.cfg, 1. / 60., 0, 0);
+        assert_eq!(app.walk.patrol.progress.facing, 0.);
+        assert_eq!((app.walk.pos.x, app.walk.pos.z), (intro.x, intro.z));
+        snap(app, name);
+    }
+    app.walk.pos = intro;
+    app.walk.patrol.progress.zoom = 0.;
+    app.hud = true;
+    app.walk.travel(0., -6.2);
+    app.walk.update(&app.cfg, 0.016, 81, 0);
+    assert_eq!(app.walk.patrol.guards[4].hp, 55.);
+    for _ in 0..3 {
+        app.walk.update(&app.cfg, 0.08, 0, 0);
+    }
+    assert_eq!(app.walk.patrol.guards[4].hp, 35.);
+    app.walk.update(&app.cfg, 0.016, 500, 0);
+    assert_eq!(app.walk.patrol.guards[4].hp, 0.);
+    assert!(app.walk.patrol.progress.ambush());
+    app.walk.travel(1.45, -1.0);
+    for _ in 0..5 {
+        app.walk.update(&app.cfg, 0.08, 0, 0);
+    }
+    app.walk.update(&app.cfg, 0.016, 500, 0);
+    assert!(!app.walk.patrol.progress.ambush());
+    assert!(app.walk.save());
+    let mut check = crate::roam::Walk::default();
+    check.resume();
+    assert!(check.patrol.progress.third && check.patrol.progress.opening);
+    assert!(!check.patrol.progress.ambush());
+    assert!(check.patrol.guards[4..].iter().all(|g| g.hp == 0.));
+    // At 5s the patrol has reached the starting spot and nobody is talking.
+    // Exercise both camera paths with the same animation time and profile.
+    let capture_scene = |name: &str, cfg: &Config| {
+        assert!(cfg.draw_world(5.));
+        let file = CString::new(name).unwrap();
+        unsafe {
+            ui_shot_start();
+            world_present();
+            ui_dump(file.as_ptr());
+            ui_end();
+        }
+        fs::read(name).unwrap()
+    };
+    assert_eq!(crate::patrol::render(5., true, true), 0);
+    let patrol = capture_scene("32-Benchmark-Clean.png", &app.cfg);
+    app.walk = Default::default();
+    app.walk.render();
+    let game = capture_scene("33-Game-Clean.png", &app.cfg);
+    assert!(
+        patrol == game,
+        "Patrol and player views differ at the bridge"
+    );
+    app.enter = now() - 5.;
+    assert!(app.available && app.patrol_bench);
+    app.hud = false;
+    snap(app, "22-NoHUD");
+    app.update(&press(84));
+    assert!(app.walk.sunset);
+    snap(app, "34-Game-Sunset");
+    app.update(&press(84));
+    assert!(!app.walk.sunset);
+    app.cfg.set("motion", 0);
+    app.hud = true;
     app.cfg.set("rt", 1);
-    snap(app, "12-RayShadows");
+    snap(app, "12-DetailShadows");
     app.cfg = app.saved.clone();
+    if std::env::args().any(|a| a == "--review") {
+        review::record(app, &a);
+    }
+    if std::env::args().any(|a| a == "--reel") {
+        // Optional in-engine capture, using a private --verify profile and fixed time steps.
+        fs::create_dir_all("reel").unwrap();
+        let mut i = 0;
+        let mut frame = |app: &mut App| {
+            app.enter = now() - i as f32 / 24.;
+            app.fade = 0.;
+            app.capend = 0.;
+            app.until = 0.;
+            app.draw(&a);
+            let path = CString::new(format!("reel/{i:04}.jpg")).unwrap();
+            unsafe {
+                ui_dump(path.as_ptr());
+                ui_end();
+            }
+            i += 1;
+        };
+        let dt = 1. / 24.;
+        app.cfg.set("counter", 0);
+        app.walk = crate::roam::Walk::new_game();
+        app.hud = false;
+        for j in 0..192 {
+            let u = j as f32 / 191.;
+            let phase = u * u * (3. - 2. * u);
+            app.walk.pos.yaw = phase * std::f32::consts::TAU;
+            let near = (1. - (phase - 0.50).abs() * 3.8).max(0.);
+            app.walk.patrol.progress.zoom = -0.49 - 1.01 * near * near * (3. - 2. * near);
+            app.walk.update(&app.cfg, dt, 0, 0);
+            frame(app);
+        }
+        app.walk.pos.yaw = 0.;
+        for j in 0..96 {
+            let u = j as f32 / 95.;
+            let phase = u * u * (3. - 2. * u);
+            app.walk.patrol.progress.facing = phase * std::f32::consts::TAU;
+            app.walk.patrol.progress.zoom = -0.49 - 0.33 * (std::f32::consts::PI * u).sin();
+            app.walk.update(&app.cfg, dt, 0, 0);
+            frame(app);
+        }
+        app.hud = true;
+        app.walk = crate::roam::Walk::new_game();
+        for j in 0..168 {
+            if (24..61).contains(&j) {
+                app.walk.travel(0., -0.14);
+            }
+            let k = match j {
+                57 => 81,
+                71 | 83 | 95 | 107 | 119 => 500,
+                _ => 0,
+            };
+            app.walk.update(&app.cfg, dt, k, 0);
+            if (24..61).contains(&j) {
+                app.walk.patrol.speed = 1.;
+                app.walk.replay_step(j as f32 * 0.104);
+            }
+            frame(app);
+        }
+        app.walk = Default::default();
+        app.walk.patrol.progress.third = true;
+        assert!(app.walk.switch_hero());
+        app.walk.interact(1);
+        for _ in 0..48 {
+            frame(app);
+        }
+        app.walk.story.close();
+        assert!(app.walk.switch_hero());
+        app.walk.interact(0);
+        for _ in 0..36 {
+            frame(app);
+        }
+        app.walk = Default::default();
+        app.walk.patrol.progress.opening = true;
+        app.walk.patrol.progress.met = 3;
+        app.walk.patrol.progress.defeated = 48;
+        app.walk.patrol.progress.third = true;
+        app.walk.travel(0., -4.4);
+        app.walk.pos.yaw = -0.056;
+        for j in 0..60 {
+            app.walk.travel(0., -0.14);
+            app.walk.patrol.speed = 1.;
+            app.walk.replay_step(j as f32 * 0.093);
+            frame(app);
+        }
+        app.walk = Default::default();
+        app.walk.travel(1.37, 0.);
+        app.walk.travel(0., -19.7);
+        app.walk.travel(-5.67, 0.);
+        app.walk.pos.pitch = -0.23;
+        for j in 0..65 {
+            let g = app.walk.patrol.guards[0];
+            if g.hp > 0. {
+                app.walk.pos.yaw = (g.x - app.walk.pos.x).atan2(app.walk.pos.z - g.z);
+            }
+            app.walk.update(
+                &app.cfg,
+                dt,
+                match j {
+                    14 | 30 => 500,
+                    42 => 81,
+                    _ => 0,
+                },
+                0,
+            );
+            frame(app);
+        }
+        app.walk = Default::default();
+        app.walk.travel(18.85, 0.);
+        app.walk.travel(0., -5.4);
+        app.walk.pos.pitch = -0.09;
+        for j in 0..39 {
+            if j < 29 {
+                app.walk.travel(0., -0.055);
+            }
+            if j == 29 {
+                assert!(app.walk.special());
+            }
+            app.walk
+                .update(&app.cfg, dt, if j == 0 { 341 } else { 0 }, 0);
+            frame(app);
+        }
+        app.walk = Default::default();
+        app.walk.travel(1.37, 0.);
+        app.walk.travel(0., -20.5);
+        app.walk.travel(11.2, 0.);
+        app.walk.travel(0., -5.2);
+        assert!(crate::action::on_wall(app.walk.pos));
+        app.walk.special();
+        for j in 0..92 {
+            if j >= 44 {
+                let u = (j - 44) as f32 / 48.;
+                app.walk.pos.yaw = std::f32::consts::PI * u * u * (3. - 2. * u);
+            }
+            app.walk.update(&app.cfg, dt, 0, 0);
+            frame(app);
+        }
+        app.walk = Default::default();
+        app.cfg = app.saved.clone();
+    }
+    // Turn through a full revolution at the same spot; the bridge must
+    // give way to both banks and to the south gate.
+    let start = app.walk.pos;
+    let mut frames = Vec::new();
+    for (i, name) in ["35-East", "36-South", "37-West"].iter().enumerate() {
+        app.walk.pos.yaw = (i + 1) as f32 * std::f32::consts::FRAC_PI_2;
+        snap(app, name);
+        let frame = fs::read(format!("{name}.png")).unwrap();
+        assert!(!frames.contains(&frame));
+        frames.push(frame);
+    }
+    app.walk.pos = start;
+    app.update(&press(86));
+    assert!(app.walk.patrol.progress.third);
+    app.walk.pos.yaw = std::f32::consts::PI;
+    app.walk.pos.pitch = -0.07;
+    app.walk.travel(0., 5.1);
+    app.walk.patrol.speed = 1.;
+    snap(app, "38-Run");
+    app.walk.patrol.speed = 0.;
+    snap(app, "39-Third");
+    app.walk.travel(0., -5.1);
+    app.walk.pos = start;
+    app.update(&press(86));
+    assert!(app.walk.patrol.progress.third);
+    app.walk.pos.pitch = -0.24;
+    app.walk.travel(1.37, 0.);
+    app.walk.travel(0., -19.7);
+    app.walk.travel(-5.67, 0.);
+    app.walk.pos.yaw = 0.;
+    let foe = app.walk.patrol.guards[0];
+    app.walk.pos.yaw = (foe.x - app.walk.pos.x).atan2(app.walk.pos.z - foe.z);
+    app.walk.update(&app.cfg, 0.016, 500, 0);
+    assert_eq!(app.walk.patrol.guards[0].hp, 65.);
+    app.walk.update(&app.cfg, 0.09, 0, 0);
+    snap(app, "40-Strike");
+    app.walk.update(&app.cfg, 0.016, 81, 0);
+    assert_eq!(app.walk.patrol.progress.defeated, 1);
+    for _ in 0..3 {
+        app.walk.update(&app.cfg, 0.085, 0, 0);
+    }
+    snap(app, "41-Burst");
+    app.walk.travel(16.8, 0.);
+    app.walk.travel(0., -5.8);
+    app.walk.pos.yaw = 0.;
+    assert!(crate::action::on_wall(app.walk.pos));
+    app.update(&press(70));
+    for _ in 0..55 {
+        app.walk.update(&app.cfg, 0.016, 0, 0);
+    }
+    assert!(app.walk.patrol.climb > 0.);
+    snap(app, "42-Climb");
+    for _ in 0..60 {
+        app.walk.update(&app.cfg, 0.016, 0, 0);
+    }
+    assert!(app.walk.patrol.progress.roof);
+    app.walk.pos.yaw = std::f32::consts::PI;
+    snap(app, "43-Roof");
+    app.walk.travel(0., -1.8);
+    app.update(&press(70));
+    assert!(app.walk.patrol.progress.intel);
+    assert!(app.walk.save());
+    let mut restored = crate::roam::Walk::default();
+    restored.resume();
+    assert!(
+        restored.patrol.progress.roof
+            && restored.patrol.progress.intel
+            && restored.patrol.progress.defeated == 1
+    );
+    app.update(&press(70));
+    assert!(!app.walk.patrol.progress.roof);
+    app.walk = Default::default();
+    app.walk.travel(18.85, 0.);
+    app.walk.travel(0., -5.4);
+    app.walk.pos.yaw = 0.;
+    app.walk.update(&app.cfg, 0.016, 341, 0);
+    for _ in 0..24 {
+        app.walk.update(&app.cfg, 0.016, 0, 0);
+    }
+    assert_eq!(app.walk.patrol.sneak(app.walk.pos), Some(2));
+    app.walk.pos.pitch = -0.09;
+    snap(app, "44-Stealth");
+    app.update(&press(70));
+    assert_eq!(app.walk.patrol.progress.defeated, 4);
+    app.walk = Default::default();
+    app.save_walk();
+    app.walk.zoom(-1);
+    assert!(app.walk.patrol.progress.third);
+    for _ in 0..6 {
+        app.walk.zoom(1);
+    }
+    assert!(app.walk.patrol.progress.third);
+    app.walk.travel(18.85, 0.);
+    app.walk.travel(0., -5.4);
+    assert_eq!(app.walk.patrol.progress.zoom, -1.5);
+    app.walk.patrol.guards[2].alert = 1.;
+    app.walk.patrol.guards[2].wind = 0.055;
+    app.walk.update(&app.cfg, 0.07, 342, 0);
+    assert!(app.walk.patrol.hp == 100. && app.walk.patrol.counter > 0.);
+    app.walk.patrol = Default::default();
+    app.walk.patrol.guards[2].alert = 1.;
+    app.walk.patrol.guards[2].wind = 0.055;
+    app.walk.update(&app.cfg, 0.07, 0, 0);
+    assert_eq!(app.walk.patrol.hp, 84.);
+    app.walk.patrol.damage = 0.;
+    app.walk.patrol.guards[2].wind = 0.035;
+    app.walk.update(&app.cfg, 0.05, 82, 0);
+    assert_eq!(app.walk.patrol.hp, 84.);
+    assert!(app.walk.patrol.stamina < 80.);
+    app.walk.patrol.dash = 0.;
+    app.walk.patrol.hp = 1.;
+    app.walk.patrol.guards[2].wind = 0.035;
+    app.walk.update(&app.cfg, 0.05, 0, 0);
+    assert_eq!(app.walk.pos, Default::default());
+    assert_eq!(app.walk.patrol.hp, 100.);
+    app.walk = Default::default();
+    // Follow a continuous route. Every step passes through the same collision
+    // resolver as keyboard and stick movement, with no teleport between stops.
+    let walk_to = |app: &mut App, x: f32, z: f32| {
+        let p = app.walk.pos;
+        app.walk.travel(x - p.x, z - p.z);
+        let got = app.walk.pos;
+        assert!(
+            (got.x - x).hypot(got.z - z) < 0.03,
+            "Blocked going from {p:?} to {x}, {z}: {got:?}"
+        );
+    };
+    let face = |app: &mut App, i: usize| {
+        let (x, z, _) = crate::roam_story::POINTS[i];
+        let p = &mut app.walk.pos;
+        p.yaw = (x - p.x).atan2(p.z - z);
+        assert_eq!(
+            app.walk.nearest(),
+            Some(i),
+            "Looking at point {i} from {p:?}",
+            p = app.walk.pos
+        );
+    };
+    let use_at = |app: &mut App, i| {
+        face(app, i);
+        app.update(&press(70));
+    };
+    app.update(&press(77));
+    assert!(app.walk.map);
+    snap(app, "26-Map");
+    app.update(&back());
+    use_at(app, 0);
+    assert_eq!(app.walk.story.dialog().unwrap().0, "Муцуми");
+    app.update(&Input {
+        h: 1,
+        ..Input::default()
+    });
+    assert_eq!(app.walk.story.dialog().unwrap().3, 1);
+    app.update(&key());
+    app.update(&back());
+    app.update(&press(258));
+    assert_eq!(app.walk.patrol.progress.hero, 1);
+    face(app, 1);
+    app.update(&press(69));
+    assert_eq!(app.walk.story.dialog().unwrap().0, "Тайё");
+    assert_eq!(app.walk.patrol.progress.met, 3);
+    snap(app, "27-Talk");
+    app.update(&back());
+    app.update(&press(258));
+    assert_eq!(app.walk.patrol.progress.hero, 0);
+    // The old player stand-in must never block either playable hero.
+    for _ in 0..2 {
+        walk_to(app, -0.56, 7.);
+        walk_to(app, -0.56, 3.6);
+        walk_to(app, -0.56, 7.);
+        app.update(&press(258));
+    }
+    walk_to(app, 1.22, 7.);
+    walk_to(app, 1.22, 3.6);
+    walk_to(app, 0., 0.);
+    app.walk.travel(6., 0.);
+    assert!((1.7..=1.83).contains(&app.walk.pos.x));
+    walk_to(app, 0., 0.);
+    app.walk.pos.yaw = 0.;
+    app.walk.pos.pitch = 0.02;
+    snap(app, "28-Bridge");
+    let before = app.walk.patrol.progress;
+    app.walk.patrol.progress.opening = true;
+    app.walk.patrol.progress.defeated |= 48;
+    app.walk.patrol.progress.third = true;
+    app.walk.pos.yaw = -0.056;
+    app.walk.pos.pitch = -0.017;
+    snap(app, "45-BridgeIdle");
+    app.walk.pos.pitch = 0.028;
+    app.walk.travel(0., -1.17);
+    app.walk.patrol.speed = 1.;
+    app.walk.replay_step(0.25);
+    snap(app, "46-BridgeWalk");
+    app.walk.travel(0., -1.05);
+    app.walk.replay_step(0.75);
+    snap(app, "47-BridgePace");
+    app.walk.patrol.progress = before;
+    app.walk.pos.yaw = 0.;
+    app.walk.pos.pitch = 0.02;
+    app.walk.patrol.speed = 0.;
+    app.walk.travel(0., 2.22);
+    app.walk.travel(0., -22.);
+    assert!((-17.60..-17.45).contains(&app.walk.pos.z));
+    use_at(app, 5);
+    assert!(app.walk.modal() && app.walk.story.flags == 0);
+    app.update(&back());
+    walk_to(app, 0., -11.);
+    walk_to(app, -16., -11.);
+    walk_to(app, -16., -10.);
+    walk_to(app, -20., -10.);
+    face(app, 2);
+    snap(app, "29-Pavilion");
+    use_at(app, 2);
+    assert_eq!(app.walk.story.flags, 1);
+    walk_to(app, -16., -10.);
+    walk_to(app, -16., -12.);
+    walk_to(app, 0., -12.);
+    walk_to(app, 18., -12.);
+    use_at(app, 3);
+    assert_eq!(app.walk.story.flags, 3);
+    walk_to(app, 19., -10.);
+    walk_to(app, 19., 6.);
+    walk_to(app, 21., 6.);
+    use_at(app, 9);
+    assert!(app.walk.modal());
+    app.update(&back());
+    walk_to(app, 19., 6.);
+    walk_to(app, 19., 21.6);
+    walk_to(app, 15.4, 21.6);
+    use_at(app, 4);
+    assert_eq!(app.walk.story.flags, 7);
+    walk_to(app, 19., 21.6);
+    walk_to(app, 19., 12.);
+    walk_to(app, 0., 12.);
+    walk_to(app, -8., 12.);
+    walk_to(app, -8., 10.7);
+    use_at(app, 7);
+    assert!(app.walk.modal());
+    app.update(&back());
+    walk_to(app, -8., 12.);
+    walk_to(app, -19., 12.);
+    walk_to(app, -19., 18.);
+    use_at(app, 8);
+    assert!(app.walk.modal());
+    app.update(&back());
+    walk_to(app, -19., 12.);
+    walk_to(app, 1.24, 12.);
+    walk_to(app, 1.24, 2.);
+    walk_to(app, 0., -16.);
+    use_at(app, 5);
+    assert_eq!(app.walk.story.flags, 15);
+    walk_to(app, 0., -22.);
+    app.walk.pos.pitch = -0.26;
+    face(app, 6);
+    snap(app, "30-Mansion");
+    use_at(app, 6);
+    assert_eq!(app.walk.story.flags, 31);
+    app.update(&back());
+    let saved_pos = app.walk.pos;
+    // Interrupt a benchmark opened via settings and return to the same place.
+    app.update(&key());
+    app.update(&click(130., 309.));
+    app.cfg.set("bench_quality", 1);
+    app.update(&key());
+    assert!(app.bench_cfg == app.cfg);
+    app.enter = now() - 3.;
+    app.update(&Input::default());
+    assert_eq!(app.page, Bench);
+    app.update(&back());
+    assert_eq!(app.page, Prefs);
+    app.cfg = app.saved.clone();
+    app.update(&back());
+    assert!(app.page == Garden && app.patrol_bench && app.available && !app.bench);
+    assert_eq!(app.walk.pos, saved_pos);
+    snap(app, "25-Return");
     app.update(&back());
     assert_eq!(app.page, Home);
     snap(app, "14-Continue");
+    app.update(&press(78));
+    assert_eq!(app.dialog, Some(NewGame));
+    app.update(&back());
+    assert!(app.dialog.is_none());
     app.update(&key());
     assert_eq!(app.page, Loading);
     app.enter = now() - 3.;
     app.update(&Input::default());
     assert_eq!(app.page, Garden);
+    assert_eq!(app.walk.pos, saved_pos);
+    assert_eq!(app.walk.story.flags, 31);
+    walk_to(app, 0., 3.);
+    walk_to(app, -1.26, 3.);
+    walk_to(app, -1.26, 7.);
+    walk_to(app, 0., 7.);
+    use_at(app, 0);
+    assert_eq!(app.walk.story.dialog().unwrap().0, "Муцуми");
+    app.update(&back());
+    assert_eq!(app.walk.story.flags, 127);
+    app.update(&press(258));
+    use_at(app, 1);
+    assert_eq!(app.walk.story.dialog().unwrap().0, "Тайё");
+    app.update(&back());
+    snap(app, "31-Finish");
+    app.update(&back());
+    app.update(&press(78));
+    app.update(&click(780., 487.));
+    assert_eq!(app.page, Loading);
+    app.enter = now() - 3.;
+    app.update(&Input::default());
+    assert_eq!(app.walk.story.flags, 0);
+    assert_eq!(app.walk.pos, intro);
     app.update(&back());
     app.update(&click(230., 546.));
     assert_eq!(app.page, Gallery);
@@ -2097,10 +3105,13 @@ fn verify(app: &mut App) {
     for k in ["interaction", "ui", "speech", "ambience"] {
         legacy.values.remove(k);
     }
+    legacy.values.remove("1_lock");
+    legacy.set("1_camera", 1);
     legacy.set("fx", 0);
     legacy.set("volume", 31);
     write("settings.json", &legacy).unwrap();
     let upgraded = Config::read(&app.all, false);
+    assert_eq!((upgraded.v("1_camera"), upgraded.v("1_lock")), (0, 1));
     assert_eq!(
         (
             upgraded.v("interaction"),
@@ -2111,5 +3122,5 @@ fn verify(app: &mut App) {
         (0, 0, 0, 31)
     );
     write("settings.json", &app.saved).unwrap();
-    fs::write("verified.txt", log).unwrap();
+    fs::write("verified.txt", format!("{log}Opening: companion follow-up, two intruders, victory and save/resume passed.\n360 degree camera: both banks, gate, third person, inspection, party switch, map travel, parry, wheel zoom, combat, dodge, respawn, stealth, climb, rooftop save and return passed.\n3D: idle orbit preserves facing and position; benchmark and player frames match at 5 s without HUD; sunset toggle passed.\nGarden: 10 interactions, 3 seals, door, letter, both characters, save/resume and new game passed.\n")).unwrap();
 }

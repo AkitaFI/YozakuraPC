@@ -32,7 +32,7 @@
 
 enum {
     RATE = 44100, BLOCK = 441, QUEUE = 3,
-    SLOTS = 80, EFFECTS = 10, VOICES = 3
+    SLOTS = 82, EFFECTS = 10, VOICES = 3
 };
 
 typedef struct {

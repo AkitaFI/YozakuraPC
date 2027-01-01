@@ -2,6 +2,7 @@ name: Desktop builds
 on:
   push:
     branches: [main, desktop-port]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -10,56 +11,145 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install X11 and Mesa
+      - name: Install X11 and OpenGL headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dri xvfb xauth
+          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
       - run: sh scripts/linux.sh
-      - name: Check isolated audio buses without a sound device
-        run: cargo test --release --locked
-      - name: Verify menu, rollback, garden and shader rendering
-        env:
-          LIBGL_ALWAYS_SOFTWARE: '1'
-        run: |
-          mkdir target/verify
-          cd target/verify
-          xvfb-run -a -s "-screen 0 1600x900x24" ../dist/Linux/YozakuraPC --verify
-          cat verified.txt
-          grep -q 'Limits: 0x0' verified.txt
-          test "$(ls *.png | wc -l)" -eq 18
+      - run: cargo test --release --locked
       - uses: actions/upload-artifact@v4
         with:
-          name: Linux
-          path: target/YozakuraPC-Linux-*.tar.gz
+          name: desktop-Linux
+          path: target/YozakuraPC-Linux-x86_64.tar.gz
           if-no-files-found: error
+
   macos:
     runs-on: macos-15-intel
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/macos.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: macOS
+          name: desktop-macOS
           path: target/YozakuraPC-macOS-Universal.zip
           if-no-files-found: error
-      - name: Run the packaged app with the runner's OpenGL driver
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # .cargo/config.toml enables static CRT linkage for x86_64-pc-windows-msvc.
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - run: cargo test --release --locked --target x86_64-pc-windows-msvc
+      - name: Package Windows x64
         run: |
-          mkdir target/verify
-          cd target/verify
-          uname -m
-          ../dist/macOS/YozakuraPC.app/Contents/MacOS/YozakuraPC --verify
+          $launchers = Get-ChildItem -LiteralPath scripts/windows -Filter *.cmd -File
+          if ($launchers.Count -ne 5) { throw 'Missing Windows launchers' }
+          $files = @('target/x86_64-pc-windows-msvc/release/YozakuraPC.exe', 'README.txt', 'CREDITS.txt', 'assets/Montserrat-LICENSE.txt') + $launchers.FullName
+          Compress-Archive -LiteralPath $files -DestinationPath target/YozakuraPC-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-Windows
+          path: target/YozakuraPC-Windows.zip
+          if-no-files-found: error
+
+  # Test the actual archives. Headless OpenGL failures stay visible independently of publishing.
+  verify:
+    needs: [linux, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-22.04
+          - platform: macOS
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+      - name: Prepare Linux package and software OpenGL
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dri libgl1 xvfb xauth
+          tar -xzf YozakuraPC-Linux-x86_64.tar.gz
+      - name: Extract macOS package
+        if: runner.os == 'macOS'
+        run: ditto -x -k YozakuraPC-macOS-Universal.zip .
+      - name: Verify menu, orbit, game and shaders
+        shell: bash
+        timeout-minutes: 35
+        run: |
+          mkdir verify
+          cd verify
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1600x900x24" ../Linux/YozakuraPC --verify
+          else
+            ../macOS/YozakuraPC.app/Contents/MacOS/YozakuraPC --verify
+          fi
           cat verified.txt
-          grep -q 'Limits: 0x0' verified.txt
-          test "$(ls *.png | wc -l)" -eq 18
+          grep -q 'Limits: 0x0 ' verified.txt
+          grep -q '3D: idle orbit preserves facing and position' verified.txt
+          shopt -s nullglob
+          frames=(*.png)
+          test "${#frames[@]}" -ge 51
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: macOS-verify
+          name: ${{ matrix.platform }}-verify
           path: |
-            target/verify/*.png
-            target/verify/verified.txt
+            verify/*.png
+            verify/verified.txt
           if-no-files-found: ignore
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release tag and files
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version to match Cargo.toml"
+            exit 1
+          fi
+          test -s docs/RELEASE.md
+          test -s docs/roam.jpg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: release
+      - name: Assemble source, preview and checksums
+        run: |
+          git archive --format=zip --prefix=YozakuraPC/ --output=release/YozakuraPC-Source.zip HEAD
+          cp docs/roam.jpg release/Preview.jpg
+          cp docs/Orbit.mp4 release/Orbit.mp4
+          if [[ -s docs/Gameplay.mp4 ]]; then
+            cp docs/Gameplay.mp4 release/Gameplay.mp4
+          fi
+          cd release
+          test -s YozakuraPC-Windows.zip
+          test -s YozakuraPC-Linux-x86_64.tar.gz
+          test -s YozakuraPC-macOS-Universal.zip
+          sha256sum * > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "YozakuraPC $GITHUB_REF_NAME" \
+            --notes-file docs/RELEASE.md release/*

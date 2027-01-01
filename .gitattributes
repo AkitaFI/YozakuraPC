@@ -6,3 +6,4 @@
 *.lock text eol=lf
 *.c text eol=lf
 *.h text eol=lf
+*.cmd -text whitespace=cr-at-eol
